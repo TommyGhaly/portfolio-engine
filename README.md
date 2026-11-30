@@ -42,6 +42,19 @@ Tickers in these examples only illustrate the syntax.
 | `research/backtest.py` | Walk-forward with no look-ahead: decide at the close, trade the next bar, holdings drift between rebalances, costs charged on turnover; CAGR / Sharpe / Sortino / Calmar / turnover |
 | `research/simulate.py` | Monte Carlo with monthly contributions: multivariate normal (GBM) or block bootstrap of history; wealth percentiles, chance of ending below what you put in, drawdown distribution |
 
+## Dashboard
+
+```bash
+pip install -e '.[dashboard]'
+pe dashboard                 # opens http://127.0.0.1:8501
+```
+
+A local, **view-only** Streamlit app:
+- **Research tab:** growth-of-$1 and drawdown charts for each optimizer, the stats table, today's weights compared with each holding's share of risk, weights over time, a Monte Carlo range chart with monthly contributions, and rolling signal quality (shown with 5 or more assets).
+- **Account tab:** a simulated demo account, or your IBKR account over a **read-only** connection. Shows cash, drift against targets, a preview of the next `pe plan` with its guardrail result, holdings outside your targets, and trade history from the ledger.
+
+Privacy and safety: it binds to `127.0.0.1` only, Streamlit's usage statistics are off, the "Deploy" (publish to cloud) button is hidden, and **no button places orders**. Trading stays in the terminal (`pe run` + CONFIRM).
+
 ## Execution (live account)
 
 Requires an Interactive Brokers account and **IB Gateway** (or TWS) running locally with the API enabled. You log in inside Gateway with your own credentials and 2FA. This app never sees or stores a password or API key.

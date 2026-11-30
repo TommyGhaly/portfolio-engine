@@ -185,6 +185,24 @@ def cmd_research(args) -> int:
     return rcli.dispatch(args)
 
 
+def cmd_dashboard(args) -> int:
+    """Local, view-only Streamlit dashboard bound to 127.0.0.1."""
+    import subprocess
+    try:
+        import streamlit  # noqa: F401
+    except ImportError:
+        print("ERROR: pip install -e '.[dashboard]' first", file=sys.stderr)
+        return 2
+    app = Path(__file__).parent / "dashboard" / "app.py"
+    cmd = [sys.executable, "-m", "streamlit", "run", str(app),
+           "--server.address", "127.0.0.1",          # never reachable from other machines
+           "--server.port", str(args.port),
+           "--browser.gatherUsageStats", "false",    # no telemetry
+           "--client.toolbarMode", "minimal",        # hides the "Deploy" (publish to cloud) button
+           "--server.headless", "true" if args.no_browser else "false"]
+    return subprocess.call(cmd)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="pe", description="Portfolio engine")
     p.add_argument("--config", default="config.yaml")
@@ -209,6 +227,10 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("halt", help="turn the kill switch on")
     sub.add_parser("resume", help="turn the kill switch off")
 
+    d = sub.add_parser("dashboard", help="local view-only dashboard (127.0.0.1)")
+    d.add_argument("--port", type=int, default=8501)
+    d.add_argument("--no-browser", action="store_true", help="don't open a browser tab")
+
     from .research.cli import add_research_parsers
     add_research_parsers(sub)
     return p
@@ -223,6 +245,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_resume(args)
         if args.cmd in ("backtest", "simulate", "optimize"):
             return cmd_research(args)
+        if args.cmd == "dashboard":
+            return cmd_dashboard(args)
         cfg = load_config(Path(args.config))
         broker = make_broker(cfg)
         return {"status": cmd_status, "plan": cmd_plan, "run": cmd_run,

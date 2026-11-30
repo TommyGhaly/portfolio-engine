@@ -1,0 +1,72 @@
+"""Dashboard data layer: no Streamlit, no network, no broker."""
+import json
+
+import pandas as pd
+import pytest
+
+from portfolio_engine.config import parse_config
+from portfolio_engine.dashboard import views as V
+from portfolio_engine.models import Instrument, Position, Snapshot
+from portfolio_engine.research.data import synthetic_prices
+
+
+@pytest.fixture(scope="module")
+def prices():
+    return synthetic_prices(n_assets=5, n_days=252 * 3, seed=2)
+
+
+def test_research_view_shapes(prices):
+    rv = V.research_view(prices, ["equal", "hrp"], rebalance="Q")
+    assert list(rv.equity.columns) == ["equal", "hrp"]
+    assert set(rv.stats.index) == {"equal", "hrp"}
+    assert (rv.drawdown <= 1e-12).all().all()
+    assert rv.weights["hrp"].sum(axis=1).round(6).eq(1).all()
+
+
+def test_current_allocation_sums_to_one(prices):
+    a = V.current_allocation(prices, "risk_parity")
+    assert a["weight"].sum() == pytest.approx(1)
+    assert a["risk_share"].sum() == pytest.approx(1)
+    assert a.attrs["vol"] > 0 and a.attrs["uses_forecasts"] is False
+
+
+def test_simulation_bands_are_ordered(prices):
+    w = pd.Series(0.2, index=prices.columns)
+    bands, summ = V.simulation_bands(prices, w, years=3, initial=1000, monthly=100,
+                                     n_paths=300, engine="bootstrap")
+    assert len(bands) == 37
+    assert (bands["p5"] <= bands["p50"]).all() and (bands["p50"] <= bands["p95"]).all()
+    assert bands["contributed"].iloc[-1] == summ["contributed"] == 1000 + 100 * 36
+
+
+def test_signal_quality_has_every_signal(prices):
+    roll, summ = V.signal_quality(prices)
+    assert set(summ.index) == {"momentum", "reversal", "low_vol", "trend"}
+    assert summ["n"].gt(0).all()
+
+
+def test_account_view(tmp_path):
+    cfg = parse_config({"targets": [{"symbol": "AAA", "weight": 0.5}, {"symbol": "BBB", "weight": 0.5}],
+                        "cash_buffer_usd": 0, "fractional": True,
+                        "guardrails": {"require_market_open": False, "max_order_usd": 300}})
+    a, b, z = Instrument("AAA"), Instrument("BBB"), Instrument("ZZZ")
+    snap = Snapshot(cash=500, positions={a.key: Position(a, 5, 100.0), z.key: Position(z, 1, 9.0)},
+                    prices={a.key: 100.0, b.key: 50.0})
+    av = V.account_view(cfg, snap, halt_file=tmp_path / "HALT")
+    assert av.drift.set_index("symbol")["current %"].round(1).to_dict() == {"AAA": 50.0, "BBB": 0.0}
+    assert av.next_orders["symbol"].tolist() == ["BBB"]
+    assert "max_order_usd" in av.guardrail_msg          # $500 order > $300 cap is surfaced
+    assert av.untargeted["symbol"].tolist() == ["ZZZ"]
+    assert av.halted is False
+
+
+def test_ledger_view(tmp_path):
+    p = tmp_path / "ledger.jsonl"
+    p.write_text("\n".join(json.dumps(r) for r in [
+        {"ts": "t1", "event": "run_submitted", "fingerprint": "f", "orders": ["x", "y"]},
+        {"ts": "t2", "event": "order_result", "fingerprint": "f", "order": "x", "status": "Filled",
+         "filled": 1, "avg_price": 10.0},
+    ]))
+    runs, fills = V.ledger_view(p)
+    assert runs["orders"].tolist() == [2] and fills["status"].tolist() == ["Filled"]
+    assert all(df.empty for df in V.ledger_view(tmp_path / "missing.jsonl"))
