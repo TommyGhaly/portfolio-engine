@@ -7,7 +7,7 @@ import pandas as pd
 import yaml
 
 from .backtest import compare, make_strategy, run_backtest
-from .data import download, load_csv, returns, synthetic_prices
+from .data import DataError, download, load_csv, returns, synthetic_prices
 from .optimize import NEEDS_MU, OPTIMIZERS
 from .risk import COV_MODELS, pca_factor_model, portfolio_vol, risk_contributions
 from .simulate import simulate
@@ -73,7 +73,11 @@ def _fmt(df: pd.DataFrame) -> str:
 
 
 def dispatch(args) -> int:
-    prices = _prices(args)
+    try:
+        prices = _prices(args)
+    except DataError as e:
+        print(f"ERROR: {e}")
+        return 2
     kw = dict(cov_model=args.cov, max_weight=args.max_weight, alpha_weights=_alpha(args))
 
     if args.cmd == "backtest":

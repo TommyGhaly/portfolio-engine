@@ -17,7 +17,10 @@ exports/
 data/
 
 # --- Python ---
+# The real venv is .venv.nosync (iCloud skips *.nosync); .venv is a symlink to it.
+.venv
 .venv/
+*.nosync
 __pycache__/
 *.egg-info/
 .pytest_cache/

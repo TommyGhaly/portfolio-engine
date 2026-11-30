@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import time
+from datetime import date
 from pathlib import Path
 
 import numpy as np
@@ -15,19 +17,59 @@ def load_csv(path: str | Path) -> pd.DataFrame:
     return df.sort_index().dropna(how="all")
 
 
+class DataError(RuntimeError):
+    pass
+
+
+def _missing(px: pd.DataFrame, tickers: list[str]) -> list[str]:
+    return [t for t in tickers if t not in px.columns or px[t].notna().sum() == 0]
+
+
+def _fetch(yf, tickers: list[str], start: str, end: str | None) -> pd.DataFrame:
+    # threads=False: yfinance's parallel downloads collide on its internal
+    # SQLite cache ("database is locked") and silently drop tickers.
+    raw = yf.download(tickers, start=start, end=end, auto_adjust=True, progress=False, threads=False)
+    if raw is None or raw.empty:
+        return pd.DataFrame()
+    if isinstance(raw.columns, pd.MultiIndex):
+        return raw["Close"]
+    return raw[["Close"]].rename(columns={"Close": tickers[0]})
+
+
 def download(tickers: list[str], start: str = "2010-01-01", end: str | None = None,
-             cache: bool = True) -> pd.DataFrame:
-    """Adjusted closes from Yahoo Finance (needs the optional `yfinance` extra)."""
-    key = CACHE / f"{'_'.join(sorted(tickers))}_{start}_{end or 'latest'}.csv"
+             cache: bool = True, retries: int = 3) -> pd.DataFrame:
+    """Adjusted closes from Yahoo Finance (needs the optional `yfinance` extra).
+
+    Fails loudly if any ticker can't be fetched, and only caches complete data,
+    so a partial download can never quietly shrink your universe."""
+    tickers = list(dict.fromkeys(tickers))
+    stamp = end or date.today().isoformat()          # open-ended pulls refresh daily
+    key = CACHE / f"{'_'.join(sorted(tickers))}_{start}_{stamp}.csv"
     if cache and key.exists():
-        return load_csv(key)
+        cached = load_csv(key)
+        if not _missing(cached, tickers):
+            return cached[tickers]
     try:
         import yfinance as yf
     except ImportError as e:
         raise ImportError("pip install -e '.[data]' to download prices, or pass --prices a CSV") from e
-    raw = yf.download(tickers, start=start, end=end, auto_adjust=True, progress=False)
-    px = raw["Close"] if isinstance(raw.columns, pd.MultiIndex) else raw[["Close"]].rename(columns={"Close": tickers[0]})
-    px = px.dropna(how="all")
+
+    px = _fetch(yf, tickers, start, end)
+    for attempt in range(retries):
+        missing = _missing(px, tickers)
+        if not missing:
+            break
+        time.sleep(1 + attempt)
+        for t in missing:                              # retry stragglers one at a time
+            got = _fetch(yf, [t], start, end)
+            if t in got.columns and got[t].notna().any():
+                px = got[[t]] if px.empty else px.drop(columns=t, errors="ignore").join(got[[t]], how="outer")
+    missing = _missing(px, tickers)
+    if missing:
+        raise DataError(f"Could not download prices for {', '.join(missing)} after {retries} retries. "
+                        "Check the symbols, or try again in a minute.")
+
+    px = px[tickers].sort_index().dropna(how="all")
     if cache:
         CACHE.mkdir(parents=True, exist_ok=True)
         px.to_csv(key)
