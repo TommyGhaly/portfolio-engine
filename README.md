@@ -1,0 +1,79 @@
+# portfolio-engine
+
+A personal quant stack in two layers:
+
+1. **Research**: alpha signals, risk models, portfolio optimizers, a walk-forward backtester and Monte Carlo simulation. It works on price data only and never touches a brokerage account.
+2. **Execution**: turns target weights into a trade list and sends it to Interactive Brokers. It has hard guardrails, a typed confirmation step and an audit log.
+
+```
+research:   prices ─► alpha ─► risk model ─► optimizer ─► backtest / simulate
+                                                │
+                                     pe optimize --write-targets
+                                                ▼
+execution:  config.yaml targets ─► engine ─► guardrails ─► confirm ─► IBKR
+```
+
+## Install
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate
+pip install -e '.[dev,data]'      # data = yfinance for downloading prices
+python scripts/check_private.py --install   # pre-commit privacy hook
+pytest
+```
+
+## Research
+
+```bash
+pe backtest --tickers SPY TLT GLD VNQ --compare           # every optimizer side by side
+pe backtest --tickers SPY TLT GLD --method hrp --cost-bps 5 --rebalance M
+pe optimize --tickers SPY TLT GLD --method risk_parity --max-weight 0.5
+pe simulate --tickers SPY TLT GLD --years 20 --initial 1000 --monthly 200 --engine bootstrap
+pe backtest --synthetic 10 --compare                      # no download needed
+```
+
+Tickers in these examples only illustrate the syntax.
+
+| Module | What's in it |
+|---|---|
+| `research/alpha.py` | Momentum (12-1), short-term reversal, low volatility, trend; cross-sectional z-scores; signal blending; information coefficient (IC) and IC IR; Grinold's IC × vol × score return forecasts |
+| `research/risk.py` | Sample, EWMA and Ledoit-Wolf covariance; PCA statistical factor model with factor/specific risk breakdown; risk contributions; VaR, CVaR, max drawdown |
+| `research/optimize.py` | Equal weight, inverse vol, minimum variance, risk parity (ERC), Hierarchical Risk Parity, max Sharpe, mean-variance. Long-only with a per-asset cap |
+| `research/backtest.py` | Walk-forward with no look-ahead: decide at the close, trade the next bar, holdings drift between rebalances, costs charged on turnover; CAGR / Sharpe / Sortino / Calmar / turnover |
+| `research/simulate.py` | Monte Carlo with monthly contributions: multivariate normal (GBM) or block bootstrap of history; wealth percentiles, chance of ending below what you put in, drawdown distribution |
+
+## Execution (live account)
+
+Requires an Interactive Brokers account and **IB Gateway** (or TWS) running locally with the API enabled. You log in inside Gateway with your own credentials and 2FA. This app never sees or stores a password or API key.
+
+```bash
+cp config.example.yaml config.yaml   # git-ignored; set your own targets and limits
+pe status                            # holdings vs targets          (read-only)
+pe plan                              # proposed orders + guardrails  (read-only)
+pe run                               # plan → type CONFIRM → submit
+pe order buy 1 XYZ --type OPT --expiry 20271217 --strike 100 --right C   # one explicit order
+pe halt / pe resume                  # kill switch
+```
+
+**Security types:** stocks and ETFs (any exchange or currency), mutual funds, bonds and crypto can be weight-funded. Options can be weight-funded once derivatives are enabled. Futures and forex are available only through `pe order`, because "put X% of my cash here" doesn't make sense for margined contracts or currency conversions.
+
+**Guardrails** (any violation blocks the whole run):
+- Weights must add up to 1.0 or less. Duplicate targets and disabled asset types are rejected.
+- `max_order_usd` and `max_run_usd` caps. Derivatives need an opt-in plus a `max_contracts` limit.
+- Uses only the smaller of cash and available funds, so it never borrows on margin.
+- Marketable **limit** orders capped at `max_slippage_pct` instead of raw market orders.
+- US market-hours check (crypto exempt). It doesn't know exchange holidays.
+- The same plan can't be submitted twice on the same day without `--force`.
+- `HALT` kill switch, checked both before planning and right before submitting.
+- Planning uses a read-only connection. Trading permission is used only after you type `CONFIRM`.
+- Every plan and fill is appended to `logs/ledger.jsonl` (git-ignored).
+
+**Status:** the IBKR adapter is written against `ib_async` but hasn't yet been run against a live Gateway. Run `pe status` and `pe plan` first, which are read-only, and start with small `max_order_usd` and `max_run_usd` caps.
+
+## Privacy
+
+`config.yaml`, `targets*.yaml`, `logs/`, `.env` and `HALT` are git-ignored. `scripts/check_private.py` runs as a pre-commit hook. It blocks those files and any staged text that looks like an IBKR account id, an account or routing number, a card number, an API key or a token.
+
+## Disclaimer
+
+This is personal software for research and for managing my own account. It isn't investment advice. Backtests and simulations describe the past and aren't forecasts.

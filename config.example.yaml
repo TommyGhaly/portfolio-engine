@@ -1,0 +1,36 @@
+# Copy to config.yaml (git-ignored) and edit.
+# The weights below are PLACEHOLDERS showing the format for each security type.
+# They are not a recommendation. Choose your own.
+
+broker:
+  host: 127.0.0.1
+  port: 4001          # IB Gateway LIVE = 4001 (TWS live = 7496). Paper would be 4002 / 7497.
+  client_id: 17
+  account: ""         # optional: your IBKR account id if you have more than one
+
+mode: buy_only        # buy_only: only invest idle cash toward underweights (no selling, no tax events)
+                      # rebalance: also SELL overweights back to target
+
+fractional: false     # IBKR API fractional-share support is limited; whole shares are the safe default
+min_trade_usd: 5      # skip orders smaller than this
+cash_buffer_usd: 25   # always leave this much cash uninvested
+
+guardrails:
+  max_order_usd: 1000         # refuse any single order above this
+  max_run_usd: 2500           # refuse a run whose total exceeds this
+  max_slippage_pct: 0.5       # limit price = last price +/- this %, instead of raw market orders
+  require_market_open: true   # crypto is exempt
+  enabled_asset_types: [STK, FUND, BOND, CRYPTO]   # add OPT / FUT / CASH to unlock them
+  derivatives:
+    enabled: false            # must be true to trade OPT or FUT at all
+    max_contracts: 1          # per order
+
+# Weights are fractions of (targeted holdings + investable cash).
+# They may add up to less than 1.0; the remainder stays in cash.
+targets:
+  - { symbol: AAA, type: STK, weight: 0.40 }                       # US stock or ETF
+  - { symbol: BBB, type: STK, weight: 0.20 }
+  - { symbol: CCC, type: STK, exchange: SMART, currency: EUR, weight: 0.10 }   # international listing
+  - { symbol: BTC, type: CRYPTO, exchange: PAXOS, weight: 0.05 }
+  # - { symbol: VFIAX, type: FUND, exchange: FUNDSERV, weight: 0.10 }        # mutual fund
+  # - { con_id: 123456789, symbol: UST-2034, type: BOND, weight: 0.10 }      # bond by IBKR conId

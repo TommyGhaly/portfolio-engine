@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "portfolio-engine"
+version = "0.1.0"
+description = "Quant research (alpha, risk, optimization, backtesting, simulation) and weight-based portfolio execution"
+requires-python = ">=3.10"
+dependencies = [
+    "ib_async>=1.0",
+    "PyYAML>=6.0",
+    "numpy>=1.26",
+    "pandas>=2.1",
+    "scipy>=1.11",
+]
+
+[project.optional-dependencies]
+data = ["yfinance>=0.2.40"]
+dev = ["pytest>=8"]
+
+[project.scripts]
+pe = "portfolio_engine.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

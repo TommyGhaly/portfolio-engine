@@ -1,0 +1,26 @@
+# --- Private: account, holdings, and trading records. NEVER commit these. ---
+config.yaml
+config.*.yaml
+!config.example.yaml
+targets*.yaml
+logs/
+*.jsonl
+HALT
+.env
+.env.*
+*.key
+*.pem
+statements/
+exports/
+
+# --- Market data cache (large, re-downloadable) ---
+data/
+
+# --- Python ---
+.venv/
+__pycache__/
+*.egg-info/
+.pytest_cache/
+build/
+dist/
+.DS_Store
