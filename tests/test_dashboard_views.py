@@ -96,7 +96,24 @@ def test_holdings_risk_math(prices):
     assert hr.stats["beta"] == pytest.approx((t["weight"] * t["beta to SPY"]).sum())
     assert hr.stats["cvar_1d"] >= hr.stats["var_1d"] > 0
     assert hr.stats["max drawdown"] <= 0
-    assert hr.total_value == pytest.approx(hr.measured_value + 100 + 70)
+    assert hr.total_value == pytest.approx(hr.measured_value + 70)   # cash is inside "measured"
+    cash = t.loc["Cash"]
+    assert cash["value $"] == pytest.approx(100) and cash["annual vol"] == 0 and cash["risk share"] == 0
+
+
+def test_cash_is_a_zero_risk_holding(prices):
+    px, snap = _risk_setup(prices)
+    with_cash = V.holdings_risk(snap, px)
+    invested = V.holdings_risk(snap, px, include_cash=False)
+    share = invested.measured_value / (invested.measured_value + 100)
+    s = with_cash.stats
+    # zero-variance cash scales volatility and beta by the invested share, exactly
+    assert s["annual vol"] == pytest.approx(invested.stats["annual vol"] * share)
+    assert s["beta"] == pytest.approx(invested.stats["beta"] * share)
+    assert s["max drawdown"] >= invested.stats["max drawdown"]              # shallower with cash
+    assert s["invested vol"] == pytest.approx(invested.stats["annual vol"])
+    assert "Cash" not in invested.table["symbol"].tolist()
+    assert "Cash" not in with_cash.corr.columns                             # no correlation for cash
 
 
 def test_holdings_risk_reports_unmeasurable_holdings(prices):
@@ -104,9 +121,8 @@ def test_holdings_risk_reports_unmeasurable_holdings(prices):
     hr = V.holdings_risk(snap, px)
     assert hr.excluded.to_dict("records") == [
         {"symbol": "PRIV", "value $": 70.0, "reason": "no public price history"}]
-    # cash dilutes risk; the unmeasured holding is not assumed riskless
-    share = hr.measured_value / (hr.measured_value + 100)
-    assert hr.stats["vol with cash"] == pytest.approx(hr.stats["annual vol"] * share)
+    # the unmeasured holding is not assumed riskless: it isn't in the weights at all
+    assert "PRIV" not in hr.table["symbol"].tolist()
 
 
 def test_holdings_risk_needs_benchmark(prices):
@@ -127,7 +143,7 @@ def _div_setup(prices):
 
 def test_diversification_ranks_uncorrelated_fund_first(prices):
     px, snap = _div_setup(prices)
-    hr = V.holdings_risk(snap, px)
+    hr = V.holdings_risk(snap, px, include_cash=False)
     dv = V.diversification_view(hr, px, amount=200,
                                 candidates={"ZERO": "uncorrelated", "CCC": "stock", "AAA": "already held"})
     c = dv.candidates
@@ -140,7 +156,8 @@ def test_diversification_ranks_uncorrelated_fund_first(prices):
 
 def test_rebalanced_weights_sum_to_one_and_lower_risk(prices):
     px, snap = _div_setup(prices)
-    dv = V.diversification_view(V.holdings_risk(snap, px), px, amount=100, candidates={})
+    dv = V.diversification_view(V.holdings_risk(snap, px, include_cash=False), px, amount=100,
+                                candidates={})
     assert dv.candidates.empty
     assert dv.rebalanced.sum().round(6).eq(1).all()
     vols = dv.rebalanced.attrs["vol"]

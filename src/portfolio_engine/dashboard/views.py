@@ -180,13 +180,18 @@ def holdings_symbols(snap: Snapshot) -> list[str]:
     return [_price_symbol(p.instrument) for p in snap.positions.values()]
 
 
+CASH = "Cash"
+
+
 def holdings_risk(snap: Snapshot, prices: pd.DataFrame, *, benchmark: str = "SPY",
-                  lookback: int = 756, level: float = 0.95) -> HoldingsRisk:
+                  lookback: int = 756, level: float = 0.95, include_cash: bool = True) -> HoldingsRisk:
     """Risk of the account as it stands today, holding today's weights fixed.
 
     `prices` holds daily closes for the holdings and the benchmark (columns are
-    Yahoo symbols). Weights are each holding's dollar value over the measured
-    holdings. Cash counts as a zero-risk asset in the "with cash" numbers."""
+    Yahoo symbols). Weights are each holding's dollar value. With `include_cash`
+    (the default), cash is one more holding with zero return and zero risk, so
+    every headline number describes the whole account; the invested-only figures
+    are kept as "invested vol" / "invested beta"."""
     if benchmark not in prices.columns:
         raise ValueError(f"no price history for benchmark {benchmark}")
     # Align on the benchmark's trading days; crypto's weekend closes are folded in by ffill.
@@ -213,28 +218,41 @@ def holdings_risk(snap: Snapshot, prices: pd.DataFrame, *, benchmark: str = "SPY
     r = r.dropna()
     b = rets[benchmark].loc[r.index]
     values = pd.Series([v for *_, v in rows], index=names)
-    w = values / values.sum()
-
-    # Plain sample covariance: with ~750 days and a handful of holdings it's well estimated,
-    # and unlike shrinkage it leaves each holding's own volatility undistorted.
-    cov = COV_MODELS["sample"](r)
-    vol = portfolio_vol(w, cov)
     var_b = float(b.var() * 252)
-    betas = pd.Series({n: float(np.cov(r[n], b)[0, 1] * 252 / var_b) for n in names})
-    beta = float(w @ betas)
-    port = r @ w
+
+    def measure(rr: pd.DataFrame, vals: pd.Series) -> dict:
+        w = vals / vals.sum()
+        # Plain sample covariance: with ~750 days and a handful of holdings it's well estimated,
+        # and unlike shrinkage it leaves each holding's own volatility undistorted.
+        cov = COV_MODELS["sample"](rr)
+        vol = portfolio_vol(w, cov)
+        betas = pd.Series({n: float(np.cov(rr[n], b)[0, 1] * 252 / var_b) for n in rr.columns})
+        beta = float(w @ betas)
+        port = rr @ w
+        return dict(w=w, cov=cov, vol=vol, betas=betas, beta=beta, port=port)
+
+    invested = measure(r, values)
+    covered = invested
+    cash_in = include_cash and snap.cash > 0
+    if cash_in:
+        # Cash is a holding with zero return and zero risk: it lowers volatility, beta and
+        # drawdowns in proportion to its share. Unmeasured holdings are NOT treated this way.
+        r_all = r.assign(**{CASH: 0.0})
+        covered = measure(r_all, pd.concat([values, pd.Series({CASH: snap.cash})]))
+    w, cov, port, betas = covered["w"], covered["cov"], covered["port"], covered["betas"]
+    vol, beta = covered["vol"], covered["beta"]
     systematic = min(1.0, beta**2 * var_b / vol**2) if vol > 0 else 0.0
-    measured = float(values.sum())
-    total = measured + snap.cash + sum(e["value $"] for e in excluded)
-    # Cash is the only thing treated as riskless; unmeasured holdings are reported, not assumed safe.
-    invested_share = measured / (measured + snap.cash) if measured + snap.cash else 0.0
+    measured = float(values.sum()) + (snap.cash if cash_in else 0.0)
+    total = float(values.sum()) + snap.cash + sum(e["value $"] for e in excluded)
+    invested_share = float(values.sum()) / (float(values.sum()) + snap.cash) if values.sum() + snap.cash else 0.0
     growth = pd.DataFrame({"Your holdings": (1 + port).cumprod(), benchmark: (1 + b).cumprod()})
 
+    corr_b = (r.corrwith(b)).reindex(w.index)                 # cash has no correlation (no movement)
     table = pd.DataFrame({
-        "value $": values, "weight": w, "annual vol": np.sqrt(np.diag(cov.values)),
-        f"beta to {benchmark}": betas, f"corr to {benchmark}": r.corrwith(b),
+        "value $": w * measured, "weight": w, "annual vol": np.sqrt(np.clip(np.diag(cov.values), 0, None)),
+        f"beta to {benchmark}": betas, f"corr to {benchmark}": corr_b,
         "risk share": risk_contributions(w, cov),
-    }).sort_values("risk share", ascending=False)
+    }).sort_values(["risk share", "value $"], ascending=False)
     table.index.name = "symbol"
 
     stats = {
@@ -243,13 +261,16 @@ def holdings_risk(snap: Snapshot, prices: pd.DataFrame, *, benchmark: str = "SPY
         "benchmark vol": float(np.sqrt(var_b)),
         "corr to benchmark": float(port.corr(b)),
         "systematic share": systematic,          # share of variance explained by the market
-        "var_1d": historical_var(port, level),   # fraction of measured holdings
+        "var_1d": historical_var(port, level),   # fraction of the covered dollars
         "cvar_1d": historical_cvar(port, level),
         "max drawdown": max_drawdown((1 + port).cumprod()),
         "benchmark max drawdown": max_drawdown((1 + b).cumprod()),
+        "cash included": cash_in,
         "invested share": invested_share,
-        "vol with cash": vol * invested_share,
-        "beta with cash": beta * invested_share,
+        "invested vol": invested["vol"],
+        "invested beta": invested["beta"],
+        "vol with cash": invested["vol"] * invested_share,
+        "beta with cash": invested["beta"] * invested_share,
         "level": level,
         "start": r.index[0], "end": r.index[-1], "days": len(r),
     }

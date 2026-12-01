@@ -521,7 +521,7 @@ def cached_diversify(holdings_items, cash, amount, start):
         pos[inst.key] = Position(inst, qty, price)
     snap = Snapshot(cash=cash, positions=pos)
     prices, _ = V.fetch_holdings_prices([s for s, *_ in holdings_items] + list(V.DIVERSIFIERS), "SPY", start)
-    hr = V.holdings_risk(snap, prices)
+    hr = V.holdings_risk(snap, prices, include_cash=False)     # compares invested mixes; cash is the money moved
     return hr, V.diversification_view(hr, prices, amount)
 
 
@@ -755,15 +755,18 @@ def cached_holdings_prices(symbols: tuple[str, ...], benchmark: str, start: str)
 
 
 def risk_tab() -> None:
-    c1, c2, c3 = st.columns([2, 1, 1])
+    c1, c2, c3, c4 = st.columns([2, 1, 1, 1.2], vertical_alignment="bottom")
     hf = c1.text_input("Holdings file", HOLDINGS_FILE,
                        help="Same file as manual mode. Enter cash and quantities from your app.")
     bench = c2.text_input("Benchmark", "SPY").strip().upper() or "SPY"
     years = c3.selectbox("Measure over", [1, 2, 3, 5], index=2, format_func=lambda y: f"{y} years")
-    st.fragment(run_every=live_every())(_risk_body)(hf, bench, years)
+    with_cash = c4.toggle("Count cash", value=True,
+                          help="On: cash is a holding with zero risk, so the numbers describe your whole "
+                               "account. Off: only what's invested.")
+    st.fragment(run_every=live_every())(_risk_body)(hf, bench, years, with_cash)
 
 
-def _risk_body(hf: str, bench: str, years: int) -> None:
+def _risk_body(hf: str, bench: str, years: int, with_cash: bool = True) -> None:
     try:
         snap, change, asof = read_holdings(hf)
     except ConfigError as e:
@@ -776,12 +779,13 @@ def _risk_body(hf: str, bench: str, years: int) -> None:
     start = f"{pd.Timestamp.today().year - years - 1}-01-01"
     try:
         prices, _ = cached_holdings_prices(tuple(V.holdings_symbols(snap)), bench, start)
-        hr = V.holdings_risk(snap, prices, benchmark=bench, lookback=252 * years)
+        hr = V.holdings_risk(snap, prices, benchmark=bench, lookback=252 * years, include_cash=with_cash)
     except (DataError, ImportError, ValueError) as e:
         st.error(str(e))
         return
     s = hr.stats
-    st.caption(f"Today's holdings with today's weights held fixed, measured on daily returns from "
+    scope = (f"your holdings plus {money(hr.cash)} cash" if s["cash included"] else "invested holdings only")
+    st.caption(f"Covers {scope}, with today's weights held fixed, measured on daily returns from "
                f"{s['start']:%b %Y} to {s['end']:%b %Y}. Past behaviour, not a forecast.")
     asof_caption(asof)
 
@@ -790,9 +794,11 @@ def _risk_body(hf: str, bench: str, years: int) -> None:
     prev = hr.total_value - change
     tile(t1, "Today", f"{'+' if change >= 0 else '−'}{money(abs(change))}",
          delta=f"{change / prev:+.2%}" if prev else None)
-    tile(t2, "Annual volatility", f"{s['annual vol']:.1%}", help=f"{bench}: {s['benchmark vol']:.1%}")
+    tile(t2, "Annual volatility", f"{s['annual vol']:.1%}",
+         help=f"{bench}: {s['benchmark vol']:.1%}. Invested holdings alone: {s['invested vol']:.1%}.")
     tile(t3, f"Beta to {bench}", f"{s['beta']:.2f}",
-              help=f"If {bench} moves 1%, these holdings have tended to move about {s['beta']:.2f}%.")
+              help=f"If {bench} moves 1%, this has tended to move about {s['beta']:.2f}%. "
+                   f"Invested holdings alone: {s['invested beta']:.2f}.")
     tile(t4, f"Bad day ({s['level']:.0%} VaR)", money(s["var_1d"] * hr.measured_value),
               help=f"1 day in 20 lost at least {s['var_1d']:.2%}. Average loss on those days "
                    f"(CVaR): {s['cvar_1d']:.2%}, about {money(s['cvar_1d'] * hr.measured_value)}.")
@@ -836,11 +842,15 @@ def _risk_body(hf: str, bench: str, years: int) -> None:
     right.markdown("##### Per holding")
     right.dataframe(t.style.format({"value $": "${:,.2f}", "weight": "{:.1%}", "annual vol": "{:.1%}",
                                     f"beta to {bench}": "{:.2f}", f"corr to {bench}": "{:.2f}",
-                                    "risk share": "{:.1%}"}),
+                                    "risk share": "{:.1%}"}, na_rep="—"),
                     hide_index=True, width="stretch")
     right.caption(f"{s['systematic share']:.0%} of the variance comes from moving with {bench}; the rest "
-                  f"is specific to these companies. Including {money(hr.cash)} cash: volatility "
-                  f"{s['vol with cash']:.1%}, beta {s['beta with cash']:.2f}.")
+                  f"is specific to these companies. " +
+                  (f"Cash is {1 - s['invested share']:.0%} of what's measured: it has no volatility, so it "
+                   f"lowers volatility from {s['invested vol']:.1%} (invested only) to {s['annual vol']:.1%}."
+                   if s["cash included"] else
+                   f"Counting your {money(hr.cash)} cash would bring volatility to {s['vol with cash']:.1%} "
+                   f"and beta to {s['beta with cash']:.2f}."))
 
     if not hr.excluded.empty:
         st.markdown("##### Not in the risk numbers")

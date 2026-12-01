@@ -242,14 +242,16 @@ def cmd_risk(args) -> int:
     start = date(date.today().year - args.years - 1, 1, 1).isoformat()
     try:
         prices, _ = fetch_holdings_prices(holdings_symbols(snap), args.benchmark, start)
-        hr = holdings_risk(snap, prices, benchmark=args.benchmark, lookback=252 * args.years)
+        hr = holdings_risk(snap, prices, benchmark=args.benchmark, lookback=252 * args.years,
+                           include_cash=not args.exclude_cash)
     except (DataError, ValueError) as e:
         print(f"ERROR: {e}", file=sys.stderr)
         return 2
     s, b = hr.stats, hr.benchmark
     print(f"Holdings risk, {s['start']:%Y-%m-%d} to {s['end']:%Y-%m-%d} ({s['days']} trading days), "
           f"today's weights held fixed\n")
-    print(f"Total value ${hr.total_value:,.2f}   measured holdings ${hr.measured_value:,.2f}   "
+    covered = "holdings + cash" if s["cash included"] else "invested holdings"
+    print(f"Total value ${hr.total_value:,.2f}   measured ({covered}) ${hr.measured_value:,.2f}   "
           f"cash ${hr.cash:,.2f}\n")
     lvl = f"{s['level']:.0%}"
     for label, v, fmt in [
@@ -262,8 +264,8 @@ def cmd_risk(args) -> int:
         (f"1-day CVaR {lvl}", s["cvar_1d"], "{:.2%}"),
         ("Max drawdown in window", s["max drawdown"], "{:.1%}"),
         (f"  {b} for comparison", s["benchmark max drawdown"], "{:.1%}"),
-        ("Volatility incl. cash", s["vol with cash"], "{:.1%}"),
-        ("Beta incl. cash", s["beta with cash"], "{:.2f}"),
+        ("Volatility, invested only", s["invested vol"], "{:.1%}"),
+        ("Beta, invested only", s["invested beta"], "{:.2f}"),
     ]:
         extra = ""
         if label.startswith("1-day"):
@@ -273,6 +275,8 @@ def cmd_risk(args) -> int:
     for _, r in hr.table.iterrows():
         print(f"{r['symbol']:<10}{r['value $']:>12,.2f}{r['weight']:>9.1%}{r['annual vol']:>8.1%}"
               f"{r[f'beta to {b}']:>7.2f}{r['risk share']:>12.1%}")
+    if s["cash included"]:
+        print("(Cash counts as a zero-risk holding; use --exclude-cash for invested holdings only.)")
     if not hr.excluded.empty:
         print("\nNot in the risk numbers:")
         for _, r in hr.excluded.iterrows():
@@ -372,6 +376,7 @@ def build_parser() -> argparse.ArgumentParser:
     r = sub.add_parser("risk", help="volatility, beta and VaR of your holdings file (read-only)")
     r.add_argument("--benchmark", default="SPY")
     r.add_argument("--years", type=int, default=3, help="years of daily history to measure over")
+    r.add_argument("--exclude-cash", action="store_true", help="measure invested holdings only")
 
     c = sub.add_parser("contribute", help="split a budget across your holdings (dollars + shares)")
     c.add_argument("budget", type=float)

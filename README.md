@@ -124,11 +124,12 @@ Measures the risk of what you hold today, using the same `holdings.yaml`:
 ```bash
 pe risk                          # vs SPY over 3 years
 pe risk --benchmark QQQ --years 5
+pe risk --exclude-cash           # invested holdings only
 ```
 
 It reports annual volatility, beta and correlation to the benchmark, the share of variance that comes from the market, historical 1-day VaR and CVaR (in % and $), max drawdown, and each holding's share of dollars vs. share of risk. The dashboard's **Holdings risk** tab shows the same numbers with charts and a correlation heatmap.
 
-Today's weights are held fixed over the window. Holdings with no public price history (e.g. private companies) count toward total value but are listed separately instead of being assumed riskless.
+Cash counts as a holding with zero return and zero risk, so the numbers describe the whole account. Use `--exclude-cash` (or the dashboard's **Count cash** toggle) to measure invested holdings only. Today's weights are held fixed over the window. Holdings with no public price history (e.g. private companies) count toward total value but are listed separately instead of being assumed riskless.
 
 ## Privacy
 
