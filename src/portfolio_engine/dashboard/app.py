@@ -30,7 +30,6 @@ if DARK:
     NEUTRAL, MEDIAN = "#8f8d84", "#9ec5f4"
     BAND = ("rgba(57,135,229,0.16)", "rgba(57,135,229,0.34)")
     DIVERGING = [[0.0, "#6da7ec"], [0.25, "#2f5f99"], [0.5, "#383835"], [0.75, "#a04a4a"], [1.0, "#e66767"]]
-    RETURNS = [[0.0, "#e66767"], [0.25, "#a04a4a"], [0.5, "#383835"], [0.75, "#2f5f99"], [1.0, "#6da7ec"]]
 else:
     PAGE = "#f6f5f1"                 # matches [theme.light] backgroundColor
     SERIES = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948"]
@@ -38,9 +37,6 @@ else:
     BAND = ("rgba(42,120,214,0.12)", "rgba(42,120,214,0.28)")
     # Diverging blue <-> red, gray midpoint, equal steps per arm (correlation: red = move together)
     DIVERGING = [[0.0, "#184f95"], [0.25, "#6da7ec"], [0.5, "#f0efec"], [0.75, "#f09a99"], [1.0, "#e34948"]]
-    # Returns: red = down, blue = up (not red/green, which colorblind viewers can't separate);
-    # every tile also prints a signed number, so color is never the only cue.
-    RETURNS = [[0.0, "#c8312f"], [0.25, "#f09a99"], [0.5, "#f0efec"], [0.75, "#9ec5f4"], [1.0, "#184f95"]]
 YOUR_MIX = "your mix"
 METHOD_COLOR = {m: SERIES[i] for i, m in enumerate(OPTIMIZERS)}      # fixed by entity, never by rank
 METHOD_COLOR[YOUR_MIX] = SERIES[7]
@@ -1120,31 +1116,323 @@ def cached_sector_weights():
     return M.sector_weights()
 
 
-@st.cache_data(show_spinner="Loading the sector's biggest companies…", ttl=6 * 3600)
-def cached_top_holdings(fund: str, n: int):
+@st.cache_data(show_spinner="Mapping all S&P 500 companies…", ttl=6 * 3600)
+def cached_index_map():
     from portfolio_engine import market as M
-    th = M.top_holdings(fund, n)
-    caps = M.market_caps(th["symbol"].tolist())
-    th["market cap"] = th["symbol"].map(caps)
-    return th
+    return M.index_map(cached_sector_weights())
+
+
+@st.cache_data(show_spinner="Loading a year of prices for every company…", ttl=3600)
+def cached_bulk_history(symbols: tuple[str, ...]):
+    from portfolio_engine import market as M
+    return M.bulk_history(list(symbols), "1y")
+
+
+@st.cache_data(show_spinner=False, ttl=45)
+def cached_bulk_recent(symbols: tuple[str, ...]):
+    """Latest price and previous close for every company; refreshed with the live timer."""
+    from portfolio_engine import market as M
+    c = M.bulk_history(list(symbols), "5d").dropna(how="all")
+    out = {}
+    for sym in c.columns:
+        col = c[sym].dropna()
+        if len(col) >= 2:
+            out[sym] = (float(col.iloc[-1]), float(col.iloc[-2]))
+    return out
+
+
+@st.cache_data(show_spinner=False, ttl=60)
+def cached_intraday(symbols: tuple[str, ...], period: str):
+    from portfolio_engine import market as M
+    try:
+        return M.intraday(list(symbols), period)
+    except Exception:
+        return pd.DataFrame()
 
 
 def _pct(v) -> str:
     return "" if v != v else f"{v:+.2%}"
 
 
-def _returns_treemap(labels, values, rets, custom, title, height=420):
-    lim = max(0.005, float(np.nanmax(np.abs(rets)))) if len(rets) else 0.01
+UP, DOWN = ("#2fd05f", "#f0483e") if DARK else ("#0e9f3e", "#d92d20")
+SPARK_DAYS = {"1D": 10, "1W": 7, "1M": 31, "3M": 92, "YTD": None, "1Y": 366}   # calendar days of trend line
+
+
+def _spark(closes: pd.Series, period: str, intra: pd.DataFrame | None = None) -> list[float]:
+    """Trend-line points for one row over the selected period. Today and 1 week use
+    intraday prices when available, like Robinhood; longer periods use daily closes."""
+    if intra is not None and not intra.empty and closes.name in intra.columns:
+        pts = intra[closes.name].dropna()
+        if len(pts) > 2:
+            return [float(v) for v in pts.values]
+    c = closes.dropna()
+    if c.empty:
+        return []
+    days = SPARK_DAYS[period]
+    start = pd.Timestamp(c.index[-1].year, 1, 1) if days is None else c.index[-1] - pd.Timedelta(days=days)
+    return [float(v) for v in c.loc[start:].values]
+
+
+PERIOD_LABEL = {"1D": "Today", "1W": "1 week", "1M": "1 month", "3M": "3 months", "YTD": "This year",
+                "1Y": "1 year"}
+
+# Robinhood-style rows, drawn as HTML (a table widget always looks like a spreadsheet).
+ROW_CSS = """
+<style>
+.rh-list{border-radius:18px;border:1px solid rgba(128,128,128,.18);overflow:hidden}
+.rh-row{display:flex;align-items:center;gap:16px;padding:14px 18px;
+        border-bottom:1px solid rgba(128,128,128,.12)}
+.rh-row:last-child{border-bottom:none}
+.rh-name{flex:1 1 40%;min-width:0}
+.rh-name b{display:block;font-size:1.02rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.rh-name span{opacity:.6;font-size:.85rem}
+.rh-own{display:inline-block;margin-left:8px;padding:1px 8px;border-radius:999px;font-size:.72rem;
+        font-weight:700;background:rgba(128,128,128,.16);opacity:1!important}
+.rh-spark{flex:0 0 120px}
+.rh-right{flex:0 0 132px;text-align:right}
+.rh-price{font-weight:700;font-size:1.02rem}
+.rh-pill{display:inline-block;margin-top:4px;min-width:74px;text-align:center;padding:3px 10px;
+         border-radius:999px;color:#fff;font-weight:700;font-size:.85rem}
+.rh-extra{flex:0 0 70px;text-align:right;opacity:.6;font-size:.85rem}
+.rh-big{font-size:2.4rem;font-weight:800;line-height:1.1;margin-top:-4px}
+.rh-chg{font-weight:700;font-size:1.05rem}
+.rh-bar{display:flex;gap:3px;width:100%;border-radius:14px;overflow:hidden;margin:6px 0 2px}
+.rh-seg{min-width:2px;display:flex;flex-direction:column;justify-content:center;align-items:center;
+        overflow:hidden;white-space:nowrap;line-height:1.15;font-size:.8rem;padding:0 4px}
+.rh-seg b,.rh-seg i{max-width:100%;overflow:hidden;text-overflow:ellipsis;font-style:normal}
+.rh-seg b{font-size:.86rem}
+.rh-bar.big .rh-seg{font-size:.85rem}.rh-bar.big .rh-seg b{font-size:.95rem}
+.rh-sec{display:flex;justify-content:space-between;align-items:baseline;margin-top:14px}
+.rh-sec b{font-size:1rem}.rh-sec span{font-weight:700}
+.rh-sub{opacity:.6;font-size:.82rem;margin-left:8px;font-weight:500}
+.rh-contrib{display:flex;align-items:center;gap:12px;padding:10px 16px;
+            border-bottom:1px solid rgba(128,128,128,.12)}
+.rh-contrib:last-child{border-bottom:none}
+.rh-contrib .who{flex:0 0 150px;min-width:0}
+.rh-contrib .who b{display:block}.rh-contrib .who span{opacity:.6;font-size:.8rem;white-space:nowrap;
+        overflow:hidden;text-overflow:ellipsis;display:block}
+.rh-contrib .track{flex:1;height:10px;border-radius:999px;background:rgba(128,128,128,.12);overflow:hidden}
+.rh-contrib .fill{height:100%;border-radius:999px}
+.rh-contrib .pts{flex:0 0 78px;text-align:right;font-weight:700}
+</style>
+"""
+
+
+def _svg_spark(points: list[float], color: str, w: int = 120, h: int = 36) -> str:
+    if len(points) < 2:
+        return ""
+    lo, hi = min(points), max(points)
+    span = (hi - lo) or 1.0
+    xs = [i * (w - 4) / (len(points) - 1) + 2 for i in range(len(points))]
+    ys = [h - 3 - (v - lo) / span * (h - 6) for v in points]
+    path = " ".join(f"{x:.1f},{y:.1f}" for x, y in zip(xs, ys))
+    return (f"<svg width='{w}' height='{h}' viewBox='0 0 {w} {h}'>"
+            f"<polyline points='{path}' fill='none' stroke='{color}' stroke-width='2.2' "
+            "stroke-linejoin='round' stroke-linecap='round'/></svg>")
+
+
+def _row(name: str, ticker: str, price: float, change: float, spark: list[float],
+         owned: bool = False, extra: str = "") -> str:
+    import html
+    up = change != change or change >= 0
+    color = UP if up else DOWN
+    chg = "—" if change != change else f"{change:+.2%}"
+    own = "<span class='rh-own'>You own</span>" if owned else ""
+    extra_html = f"<div class='rh-extra'>{extra}</div>" if extra else ""
+    return (f"<div class='rh-row'><div class='rh-name'><b>{html.escape(name)}</b>"
+            f"<span>{html.escape(ticker)}</span>{own}</div>"
+            f"<div class='rh-spark'>{_svg_spark(spark, color)}</div>{extra_html}"
+            f"<div class='rh-right'><div class='rh-price'>${price:,.2f}</div>"
+            f"<div class='rh-pill' style='background:{color}'>{chg}</div></div></div>")
+
+
+NEUTRAL_FILL = "#3a3a36" if DARK else "#e4e3dd"
+
+
+def _hex(c: str) -> tuple[int, int, int]:
+    c = c.lstrip("#")
+    return int(c[0:2], 16), int(c[2:4], 16), int(c[4:6], 16)
+
+
+def _shade(ret: float, lim: float) -> tuple[str, str]:
+    """Background and text color for a piece of a bar: deeper green/red for bigger moves."""
+    if ret != ret:
+        return NEUTRAL_FILL, "inherit"
+    t = min(1.0, abs(ret) / lim) if lim > 0 else 1.0
+    a, b = _hex(NEUTRAL_FILL), _hex(UP if ret >= 0 else DOWN)
+    mix = 0.22 + 0.78 * t
+    rgb = tuple(round(x + (y - x) * mix) for x, y in zip(a, b))
+    text = "#ffffff" if mix > 0.55 else "inherit"
+    return "#%02x%02x%02x" % rgb, text
+
+
+SHORT_SECTOR = {"Technology": "Tech", "Consumer discretionary": "Discretionary", "Communication": "Comms",
+                "Consumer staples": "Staples", "Health care": "Health", "Real estate": "Real estate"}
+
+
+def _bar(seg: pd.DataFrame, lim: float, *, big: bool = False, show_from: float = 0.06,
+         height: int = 52, tip=None, short=None) -> str:
+    """One rounded proportional bar: each piece's width is its share, its color its move."""
+    import html
+    parts = []
+    for _, r in seg.iterrows():
+        bg, fg = _shade(r["ret"], lim)
+        chg = "" if r["ret"] != r["ret"] else f"{r['ret']:+.2%}"
+        inner = (f"<b>{html.escape(str(short(r['label']) if short else r['label']))}</b><i>{chg}</i>"
+                 if r["share"] >= show_from else "")
+        title = html.escape(tip(r) if tip else f"{r['label']} · {r['share']:.1%} · {chg}")
+        parts.append(f"<div class='rh-seg' title='{title}' style='flex:{r['share']:.5f} 1 0;"
+                     f"background:{bg};color:{fg}'>{inner}</div>")
+    return (f"<div class='rh-bar{' big' if big else ''}' style='height:{height}px'>"
+            + "".join(parts) + "</div>")
+
+
+INK_TEXT = "#e4e2db" if DARK else "#2d2c29"
+
+
+def _market_map(m: pd.DataFrame, rets: pd.DataFrame, period: str, weights: dict, lim: float) -> None:
+    """Rectangles for every sector, sized by share of the S&P 500. Clicking one zooms into its
+    companies; the bar along the top goes back. Same shades as the pills and bars."""
+    from portfolio_engine import market as M
+    ids, labels, parents, values, colors, texts, tips, inks = [], [], [], [], [], [], [], []
+
+    def add(i, label, parent, value, ret, text, tip):
+        bg, fg = _shade(ret, lim)
+        ids.append(i); labels.append(label); parents.append(parent); values.append(value)
+        colors.append(bg); inks.append(INK_TEXT if fg == "inherit" else fg)
+        texts.append(text); tips.append(tip)
+
+    spx = rets.loc["SPY", period]
+    total = sum(weights.get(f, 0) for f in M.SECTOR_FUNDS) or 1.0
+    add("root", "S&P 500", "", total, spx, f"{_pct(spx)}", f"S&P 500 · {_pct(spx)}")
+    for f in sorted(M.SECTOR_FUNDS, key=lambda x: -weights.get(x, 0)):
+        w, d = weights.get(f, 0), m[m["fund"] == f]
+        if w <= 0 or d.empty:
+            continue
+        name_, r = M.SECTOR_FUNDS[f][0], rets.loc[f, period]
+        add(f, name_, "root", w, r, _pct(r),
+            f"{name_} · {w:.1%} of the S&P 500 · {len(d)} companies · {_pct(r)}<br>Click to break it down")
+        names = dict(zip(d["symbol"], d["name"]))
+        # every company gets its own rectangle; only microscopic ones (<0.15% of the sector) merge
+        for _, c in M.segments(d, "weight", period, "symbol", min_share=0.0015, max_named=120).iterrows():
+            many = c["count"] > 1
+            add(f"{f}/{c['label']}", c["label"], f, w * c["share"], c["ret"], _pct(c["ret"]),
+                (f"{c['label']} smaller companies · {c['share']:.1%} of {name_} · avg {_pct(c['ret'])}" if many else
+                 f"{names.get(c['label'], c['label'])} · {c['share']:.1%} of {name_} · {_pct(c['ret'])}"))
+
+    values[0] = sum(v for v, par in zip(values, parents) if par == "root")   # parts must add up exactly
     fig = go.Figure(go.Treemap(
-        labels=labels, parents=[""] * len(labels), values=values, customdata=custom,
-        marker=dict(colors=rets, colorscale=RETURNS, cmid=0, cmin=-lim, cmax=lim, line=dict(width=2, color=PAGE),
-                    pad=dict(t=2, l=2, r=2, b=2)),
+        ids=ids, labels=labels, parents=parents, values=values, branchvalues="total", maxdepth=2,
+        customdata=np.column_stack([texts, tips]),
+        marker=dict(colors=colors, cornerradius=12, line=dict(width=4, color=PAGE), pad=dict(t=30, l=4, r=4, b=4)),
         texttemplate="<b>%{label}</b><br>%{customdata[0]}", textposition="middle center",
-        hovertemplate="<b>%{label}</b><br>%{customdata[1]}<br>%{customdata[0]}<extra></extra>",
-        tiling=dict(pad=2), sort=True))
-    fig.update_layout(title=title, margin=dict(l=4, r=4, t=44, b=4), height=height,
-                      paper_bgcolor="rgba(0,0,0,0)", font=dict(family=FONT, size=13))
-    return fig
+        textfont=dict(family=FONT, size=17, color=inks),
+        hovertemplate="%{customdata[1]}<extra></extra>",
+        pathbar=dict(visible=True, thickness=30, textfont=dict(family=FONT, size=14)),
+        tiling=dict(pad=4), sort=True, root=dict(color="rgba(0,0,0,0)")))
+    fig.update_layout(height=520, margin=dict(l=0, r=0, t=0, b=0), paper_bgcolor="rgba(0,0,0,0)",
+                      font=dict(family=FONT), uniformtext=dict(minsize=11, mode="hide"))
+    st.markdown("#### Market map")
+    st.caption("Each rectangle is a sector, sized by its share of the S&P 500. **Click a sector to break it "
+               "down into its companies.** Click the bar along the top to go back. Hover for details.")
+    with st.container(border=True):
+        st.plotly_chart(fig, width="stretch", theme=None, config={"displayModeBar": False})
+
+
+def _breakdown(m: pd.DataFrame, rets: pd.DataFrame, period: str, weights: dict) -> None:
+    """Whole market → sectors → companies → who moved it, as proportional bars."""
+    from portfolio_engine import market as M
+    lim = max(0.004, float(np.nanpercentile(np.abs(m[period].dropna()), 70))) if m[period].notna().any() else 0.01
+    spx = rets.loc["SPY", period]
+    _market_map(m, rets, period, weights, lim)
+    st.markdown("#### Sector breakdown")
+    st.caption(f"Each sector's bar is split into its companies by size. The S&P 500 is {_pct(spx)} "
+               f"{PERIOD_LABEL[period].lower()}. Hover any piece for details.")
+
+    funds = sorted(M.SECTOR_FUNDS, key=lambda f: -weights.get(f, 0))
+    html_ = ROW_CSS
+
+    # 2) each sector, by company
+    for f in funds:
+        d = m[m["fund"] == f]
+        if d.empty:
+            continue
+        # every company big enough to see gets its own piece; only hairline-thin ones merge
+        cs = M.segments(d, "weight", period, "symbol", min_share=0.004, max_named=60)
+        names = dict(zip(d["symbol"], d["name"]))
+        r_sec = rets.loc[f, period]
+        html_ += (f"<div class='rh-sec'><b>{M.SECTOR_FUNDS[f][0]}<span class='rh-sub'>"
+                  f"{weights.get(f, 0):.0%} of the market · {len(d)} companies</span></b>"
+                  f"<span style='color:{UP if r_sec >= 0 else DOWN}'>{_pct(r_sec)}</span></div>")
+        html_ += _bar(cs, lim, height=48, show_from=0.07,
+                      tip=lambda r, names=names, f=f: (f"{names.get(r['label'], r['label'])} ({r['label']}) · "
+                                                       f"{r['share']:.1%} of {f} · {_pct(r['ret'])}"
+                                                       if r["count"] == 1 else
+                                                       f"{r['label']} smaller companies · {r['share']:.1%} of {f} · "
+                                                       f"avg {_pct(r['ret'])}"))
+    st.markdown(html_, unsafe_allow_html=True)
+
+    # 3) individual contributors: who moved the index
+    c = M.contributions(m, period)
+    if c.empty:
+        return
+    st.markdown("#### What moved the market")
+    total = c["contribution"].sum()
+    st.caption(f"Contribution = a company's share of the S&P 500 × its move, in percentage points of the "
+               f"index. All companies together: ≈{total * 100:+.2f} pts vs. the S&P 500's actual "
+               f"{spx * 100:+.2f}% (sizes are approximate: the sector funds cap their biggest holdings).")
+    top, bottom = c.head(6), c.tail(6).iloc[::-1]
+    scale = float(max(top["contribution"].abs().max(), bottom["contribution"].abs().max(), 1e-9))
+
+    def rows(df):
+        out = []
+        for _, r in df.iterrows():
+            col = UP if r["contribution"] >= 0 else DOWN
+            out.append(f"<div class='rh-contrib'><div class='who'><b>{r['symbol']}</b><span>{r['name']}</span></div>"
+                       f"<div class='track'><div class='fill' style='width:{abs(r['contribution']) / scale * 100:.0f}%;"
+                       f"background:{col}'></div></div>"
+                       f"<div class='rh-pill' style='background:{col};margin-top:0'>{_pct(r[period])}</div>"
+                       f"<div class='pts' style='color:{col}'>{r['contribution'] * 100:+.2f} pts</div></div>")
+        return ROW_CSS + "<div class='rh-list'>" + "".join(out) + "</div>"
+
+    l, r_ = st.columns(2)
+    l.markdown("**Pushed it up**")
+    l.markdown(rows(top[top["contribution"] > 0]) if (top["contribution"] > 0).any() else "Nothing up.",
+               unsafe_allow_html=True)
+    r_.markdown("**Dragged it down**")
+    r_.markdown(rows(bottom[bottom["contribution"] < 0]) if (bottom["contribution"] < 0).any() else "Nothing down.",
+                unsafe_allow_html=True)
+
+
+def _rows(rows: list[str], where=st) -> None:
+    where.markdown(ROW_CSS + "<div class='rh-list'>" + "".join(rows) + "</div>", unsafe_allow_html=True)
+
+
+def _price_chart(closes: pd.Series, period: str, label: str, intra: pd.DataFrame | None = None,
+                 prev_close: float | None = None, height=320):
+    """One clean line, green if up over the period and red if down, like Robinhood.
+    The dotted line is where the period started (yesterday's close for Today)."""
+    if intra is not None and not intra.empty and label in intra.columns and intra[label].notna().sum() > 2:
+        c = intra[label].dropna()
+        base = prev_close if period == "1D" and prev_close else float(c.iloc[0])
+        when = "%b %d, %I:%M %p"
+    else:
+        days = SPARK_DAYS[period] or (closes.index[-1] - pd.Timestamp(closes.index[-1].year, 1, 1)).days
+        c = closes.dropna().loc[closes.index[-1] - pd.Timedelta(days=max(days, 10)):]
+        base = float(c.iloc[0])
+        when = "%b %d, %Y"
+    color = UP if c.iloc[-1] >= base else DOWN
+    fig = go.Figure()
+    fig.add_scatter(x=list(range(len(c))), y=c.values, mode="lines", line=dict(width=2.5, color=color),
+                    customdata=c.index, showlegend=False,
+                    hovertemplate="$%{y:,.2f}<br>%{customdata|" + when + "}<extra></extra>")
+    fig.add_hline(y=base, line=dict(color=NEUTRAL, width=1, dash="dot"))
+    fig.update_layout(height=height, margin=dict(l=0, r=0, t=8, b=0), hovermode="x",
+                      paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+                      font=dict(family=FONT, size=12))
+    fig.update_xaxes(visible=False)          # even spacing: no overnight/weekend gaps, like Robinhood
+    fig.update_yaxes(visible=False)
+    st.plotly_chart(fig, width="stretch", theme="streamlit", config={"displayModeBar": False})
 
 
 def market_tab() -> None:
@@ -1166,97 +1454,105 @@ def _market_body(period: str) -> None:
         st.error(f"Could not load market data: {e}")
         return
     rets = M.period_returns(hist, quotes)
+    weights = cached_sector_weights()
+    intra = cached_intraday(syms, period)
+
+    pick = st.session_state.get("mkt_open")
+    if pick in M.SECTOR_FUNDS:
+        _sector_page(pick, period, rets, hist, weights, yahoo_symbol, asof, intra, quotes)
+        return
+
+    try:
+        m = cached_index_map()
+        members = tuple(sorted(m["symbol"].unique()))
+        mh = cached_bulk_history(members)
+        mq = cached_bulk_recent(members)
+        m = m.join(M.period_returns(mh[[c for c in members if c in mh.columns]], mq), on="symbol")
+        _breakdown(m, rets, period, weights)
+    except Exception as e:
+        st.warning(f"Market breakdown unavailable right now: {e}")
+
+    st.markdown("#### Markets")
+    _rows([_row(label, sym, rets.loc[sym, "price"], rets.loc[sym, period], _spark(hist[sym], period, intra))
+           for sym, label in M.INDICES.items()])
+
+    st.markdown("#### Sectors")
+    order = sorted(funds, key=lambda f: -weights.get(f, 0))
+    for f in order:
+        row, btn = st.columns([14, 1], vertical_alignment="center", gap="small")
+        share = weights.get(f)
+        _rows([_row(M.SECTOR_FUNDS[f][0], f, rets.loc[f, "price"], rets.loc[f, period],
+                    _spark(hist[f], period, intra),
+                    extra=f"{share:.0%} of S&P" if share else "")], row)
+        if btn.button("", icon=":material/chevron_right:", key=f"open_{f}", type="tertiary",
+                      help=f"See every company in {M.SECTOR_FUNDS[f][0]}"):
+            st.session_state["mkt_open"] = f
+            st.rerun(scope="fragment")
     asof_caption(asof)
 
-    cols = st.columns(len(M.INDICES))
-    for col, (sym, label) in zip(cols, M.INDICES.items()):
-        r = rets.loc[sym]
-        tile(col, label, f"${r['price']:,.2f}", delta=_pct(r[period]) + f" {M.PERIODS[period].lower()}",
-             help=f"{sym}, a fund that tracks the {label}.")
 
-    weights = cached_sector_weights()
-    sec = pd.DataFrame({"fund": funds, "sector": [M.SECTOR_FUNDS[f][0] for f in funds],
-                        "share of S&P 500": [weights.get(f, 1 / len(funds)) for f in funds]})
-    for k in M.PERIODS:
-        sec[k] = [rets.loc[f, k] for f in funds]
-    fig = _returns_treemap(sec["sector"], sec["share of S&P 500"], sec[period].values,
-                           np.column_stack([[_pct(v) for v in sec[period]],
-                                            [f"{w:.1%} of the S&P 500 · {f}" for w, f in
-                                             zip(sec["share of S&P 500"], sec["fund"])]]),
-                           f"S&P 500 sectors, sized by weight · {M.PERIODS[period]} (blue up, red down)")
-    chart(fig)
-
-    best, worst = sec.loc[sec[period].idxmax()], sec.loc[sec[period].idxmin()]
-    st.caption(f"{M.PERIODS[period]}: best **{best['sector']}** ({_pct(best[period])}), worst "
-               f"**{worst['sector']}** ({_pct(worst[period])}). Sector funds are the SPDR sector ETFs; "
-               "returns include dividends.")
-    table = sec.sort_values("share of S&P 500", ascending=False)
-    st.dataframe(table.style.format({"share of S&P 500": "{:.1%}"} | {k: "{:+.2%}" for k in M.PERIODS}),
-                 hide_index=True, width="stretch")
-
-    # ---- hone in on one sector
-    st.markdown("##### Hone in on a sector")
-    order = table["fund"].tolist()
-    pick = st.selectbox("Sector", order, format_func=lambda f: f"{M.SECTOR_FUNDS[f][0]} ({f})",
-                        key="mkt_sector")
-    n = 10
+def _sector_page(pick, period, rets, hist, weights, yahoo_symbol, asof, intra=None, quotes=None) -> None:
+    from portfolio_engine import market as M
+    name_ = M.SECTOR_FUNDS[pick][0]
+    if st.button("All sectors", icon=":material/arrow_back:", type="tertiary", key="mkt_back"):
+        st.session_state.pop("mkt_open", None)
+        st.rerun(scope="fragment")
     try:
-        th = cached_top_holdings(pick, n)
+        m = cached_index_map()
+        d = m[m["fund"] == pick].copy()
+        members = tuple(sorted(d["symbol"].unique()))
+        mh = cached_bulk_history(members)
+        mq = cached_bulk_recent(members)
+        mintra = cached_intraday(members, period)
     except Exception as e:
-        st.error(f"Could not load {pick}'s holdings: {e}")
-        return
-    members = tuple(th["symbol"])
-    try:
-        mh = cached_market_history(members + ("SPY", pick))
-        mq, _ = cached_quotes(tuple(sorted(members)))
-    except Exception as e:
-        st.error(f"Could not load prices: {e}")
+        st.error(f"Could not load {name_} companies: {e}")
         return
     mr = M.period_returns(mh[[c for c in members if c in mh.columns]], mq)
-    th = th.join(mr, on="symbol")
+    d = d.join(mr, on="symbol")
     try:
         mine = {yahoo_symbol(p.instrument) for p in read_holdings()[0].positions.values()}
     except Exception:
         mine = set()
-    th["you own"] = th["symbol"].isin(mine)
+    d["you own"] = d["symbol"].isin(mine)
 
-    name_ = M.SECTOR_FUNDS[pick][0]
-    s1, s2, s3, s4 = st.columns(4)
-    tile(s1, name_, f"${rets.loc[pick, 'price']:,.2f}", delta=_pct(rets.loc[pick, period]),
-         help=f"{pick}, the SPDR {name_} fund.")
-    tile(s2, "Share of the S&P 500", f"{weights.get(pick, float('nan')):.1%}")
-    tile(s3, f"Top {n} companies' share of the sector", f"{th['weight'].sum():.0%}",
-         help="How concentrated the sector is in its biggest names.")
-    owned = th[th["you own"]]["symbol"].tolist()
-    tile(s4, "You own", ", ".join(owned) if owned else "none of these")
+    ch = rets.loc[pick, period]
+    color = UP if ch >= 0 else DOWN
+    st.markdown(ROW_CSS + f"<div style='opacity:.7;font-weight:600'>{name_} · {pick}</div>"
+                f"<div class='rh-big'>${rets.loc[pick, 'price']:,.2f}</div>"
+                f"<div class='rh-chg' style='color:{color}'>{ch:+.2%} "
+                f"<span style='opacity:.65;font-weight:500'>{PERIOD_LABEL[period].lower()}</span></div>",
+                unsafe_allow_html=True)
+    _price_chart(hist[pick], period, pick, intra,
+                 prev_close=(quotes or {}).get(pick, (None, None))[1])
 
-    left, right = st.columns([3, 2])
-    fig = _returns_treemap(th["symbol"], th["weight"], th[period].values,
-                           np.column_stack([[_pct(v) for v in th[period]],
-                                            [f"{nm} · {w:.1%} of {pick}" + (" · you own it" if o else "")
-                                             for nm, w, o in zip(th["name"], th["weight"], th["you own"])]]),
-                           f"{name_}: biggest companies, sized by weight · {M.PERIODS[period]}", height=400)
-    chart(fig, left)
+    up = int((d[period] > 0).sum())
+    owned = d[d["you own"]]["symbol"].tolist()
+    c1, c2, c3, c4 = st.columns(4)
+    tile(c1, "Companies", f"{len(d)}")
+    tile(c2, f"Up {PERIOD_LABEL[period].lower()}", f"{up} of {d[period].notna().sum()}")
+    share = weights.get(pick)
+    tile(c3, "Share of the S&P 500", f"{share:.1%}" if share else "—")
+    tile(c4, "You own", ", ".join(owned) if owned else "none")
 
-    line = mh[[pick, "SPY"]].dropna().loc[pd.Timestamp.today() - pd.DateOffset(years=1):]
-    line = line / line.iloc[0] - 1
-    fig = go.Figure()
-    fig.add_scatter(x=line.index, y=line["SPY"], name="S&P 500 (SPY)", mode="lines",
-                    line=dict(width=2, color=NEUTRAL), hovertemplate="SPY %{y:+.1%}<extra></extra>")
-    fig.add_scatter(x=line.index, y=line[pick], name=f"{name_} ({pick})", mode="lines",
-                    line=dict(width=2, color=SERIES[0]), hovertemplate=f"{pick} %{{y:+.1%}}<extra></extra>")
-    fig.update_layout(title=f"{name_} vs. the S&P 500, last year", hovermode="x unified")
-    chart(style(fig, height=400).update_yaxes(tickformat="+.0%"), right)
-
-    show = th[["symbol", "name", "weight", "market cap", "price"] + list(M.PERIODS) + ["you own"]].copy()
-    show["market cap"] = show["market cap"] / 1e9
-    st.dataframe(show.style.format({"weight": "{:.1%}", "market cap": "${:,.0f}B", "price": "${:,.2f}"}
-                                   | {k: "{:+.2%}" for k in M.PERIODS}, na_rep="—"),
-                 hide_index=True, width="stretch",
-                 column_config={"weight": st.column_config.Column(f"weight in {pick}"),
-                                "you own": st.column_config.CheckboxColumn("you own")})
-    st.caption("Top 10 holdings of the sector fund. Market data from Yahoo Finance, which can be "
-               "delayed ~15 minutes. For information, not a recommendation.")
+    st.markdown(f"#### Companies in {name_}")
+    f1, f2 = st.columns([3, 1])
+    q = f1.text_input("Search", placeholder="Search by name or ticker", key=f"mkt_search_{pick}",
+                      label_visibility="collapsed").strip().lower()
+    sort = f2.selectbox("Sort", ["Biggest", "Best", "Worst"], key="mkt_sort", label_visibility="collapsed")
+    if q:
+        d = d[d["symbol"].str.lower().str.contains(q) | d["name"].str.lower().str.contains(q)]
+    d = d.sort_values({"Biggest": "weight", "Best": period, "Worst": period}[sort],
+                      ascending=sort == "Worst", na_position="last")
+    rows = [_row(r["name"], r["symbol"], r["price"], r[period],
+                 _spark(mh[r["symbol"]], period, mintra) if r["symbol"] in mh.columns else [],
+                 owned=bool(r["you own"]), extra=f"{r['weight']:.1%}")
+            for _, r in d.iterrows() if r["price"] == r["price"]]
+    with st.container(height=640, border=False):
+        _rows(rows)
+    st.caption(f"{len(rows)} companies. The grey number is each company's weight in {pick}. Holdings from the "
+               "fund issuer's daily list; prices from Yahoo Finance (can be ~15 min delayed). Information, "
+               "not a recommendation.")
+    asof_caption(asof)
 
 
 def contribute_tab() -> None:

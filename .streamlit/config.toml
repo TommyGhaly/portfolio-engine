@@ -12,7 +12,7 @@ toolbarMode = "minimal"
 # Softer than pure white / pure black. Defining both light and dark lets the
 # dashboard follow your system setting (switchable under ⋮ → Settings).
 [theme]
-baseRadius = "0.75rem"
+baseRadius = "1.1rem"
 showWidgetBorder = true
 
 [theme.light]

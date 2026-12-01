@@ -16,7 +16,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-data = ["yfinance>=0.2.40"]
+data = ["yfinance>=0.2.40", "openpyxl>=3.1"]
 dashboard = ["streamlit>=1.40", "plotly>=5.24"]
 dev = ["pytest>=8"]
 
