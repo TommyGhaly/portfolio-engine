@@ -30,6 +30,7 @@ if DARK:
     NEUTRAL, MEDIAN = "#8f8d84", "#9ec5f4"
     BAND = ("rgba(57,135,229,0.16)", "rgba(57,135,229,0.34)")
     DIVERGING = [[0.0, "#6da7ec"], [0.25, "#2f5f99"], [0.5, "#383835"], [0.75, "#a04a4a"], [1.0, "#e66767"]]
+    RETURNS = [[0.0, "#e66767"], [0.25, "#a04a4a"], [0.5, "#383835"], [0.75, "#2f5f99"], [1.0, "#6da7ec"]]
 else:
     PAGE = "#f6f5f1"                 # matches [theme.light] backgroundColor
     SERIES = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948"]
@@ -37,6 +38,9 @@ else:
     BAND = ("rgba(42,120,214,0.12)", "rgba(42,120,214,0.28)")
     # Diverging blue <-> red, gray midpoint, equal steps per arm (correlation: red = move together)
     DIVERGING = [[0.0, "#184f95"], [0.25, "#6da7ec"], [0.5, "#f0efec"], [0.75, "#f09a99"], [1.0, "#e34948"]]
+    # Returns: red = down, blue = up (not red/green, which colorblind viewers can't separate);
+    # every tile also prints a signed number, so color is never the only cue.
+    RETURNS = [[0.0, "#c8312f"], [0.25, "#f09a99"], [0.5, "#f0efec"], [0.75, "#9ec5f4"], [1.0, "#184f95"]]
 YOUR_MIX = "your mix"
 METHOD_COLOR = {m: SERIES[i] for i, m in enumerate(OPTIMIZERS)}      # fixed by entity, never by rank
 METHOD_COLOR[YOUR_MIX] = SERIES[7]
@@ -990,6 +994,271 @@ def _risk_body(hf: str, bench: str, years: int, with_cash: bool = True) -> None:
             f"- **Correlation:** red cells move together (little diversification); blue cells offset.")
 
 
+def exposure_tab() -> None:
+    from portfolio_engine.research import factors as F
+    c1, c2, c3 = st.columns([1, 1, 2], vertical_alignment="bottom")
+    years = c1.selectbox("Measure over", [1, 2, 3, 5], index=2, format_func=lambda y: f"{y} years",
+                         key="exp_years")
+    with_cash = c2.toggle("Count cash", value=True, key="exp_cash",
+                          help="On: cash dilutes every exposure (whole account). Off: invested holdings only.")
+    try:
+        snap, _, asof = read_holdings()
+    except ConfigError as e:
+        st.info(str(e))
+        return
+    start = f"{pd.Timestamp.today().year - years - 1}-01-01"
+    try:
+        prices, _ = cached_holdings_prices(tuple(V.exposure_tickers(snap)), "SPY", start)
+        ev = V.exposure_view(snap, prices, lookback=252 * years, include_cash=with_cash)
+    except (DataError, ValueError) as e:
+        st.error(str(e))
+        return
+    fe, L = ev.factors, ev.factors.loadings
+    st.caption(f"How your holdings' daily returns moved with broad market forces, {ev.start:%b %Y} to "
+               f"{ev.end:%b %Y}, with today's weights held fixed"
+               + (f" and {money(snap.cash)} cash counted" if ev.invested_share < 1 else "") + ". "
+               + (f"Left out (too little history): {', '.join(ev.excluded)}. " if ev.excluded else "")
+               + "Past behaviour, not a forecast.")
+
+    heavy = L[L["heavy"]]
+    t1, t2, t3 = st.columns(3)
+    mkt = L.set_index("factor").loc["Market"]
+    tile(t1, "Market exposure", f"{mkt['loading']:.2f}×",
+         help="Moves this many times the S&P 500 (SPY). Same as beta.")
+    tile(t2, "Explained by these factors", f"{fe.r2:.0%}",
+         help="Share of your day-to-day ups and downs these factors account for. The rest is "
+              "specific to your companies.")
+    top_sector = ev.sectors.index[0]
+    tile(t3, "Behaves most like", f"{F.SECTORS[top_sector]} {ev.sectors.iloc[0]:.0%}",
+         help="From the sector look-alike below.")
+
+    with st.container(border=True):
+        st.markdown("**Heavy exposures**" if not heavy.empty else "**No heavy exposures beyond the market**")
+        lines = []
+        for _, r in heavy.iterrows():
+            lines.append(f"- **{r['factor']}** ({r['loading']:+.2f}): {r['meaning']}. Adds about "
+                         f"**{abs(r['yearly swing']):.1%}** of yearly swing and **{r['risk share']:.0%}** of "
+                         f"your risk.")
+        light = L[(~L["heavy"]) & (L["t-stat"].abs() >= 2) & (L["factor"] != "Market")]
+        if not light.empty:
+            lines.append("- Smaller but clear tilts: " + ", ".join(
+                f"{r['factor']} ({r['meaning']})" for _, r in light.iterrows()) + ".")
+        lines.append(f"- **{fe.specific_share:.0%}** of your daily moves aren't explained by any factor: "
+                     "that's company-specific risk from holding a few individual stocks.")
+        st.markdown("\n".join(lines))
+
+    left, right = st.columns(2)
+    Lp = L[L["factor"] != "Market"].iloc[::-1]
+    fig = go.Figure()
+    fig.add_bar(y=Lp["factor"], x=Lp["yearly swing"], orientation="h",
+                marker_color=[SERIES[1] if h else SERIES[0] for h in Lp["heavy"]],
+                customdata=Lp[["loading", "t-stat", "meaning"]].values,
+                hovertemplate="%{y}: %{customdata[2]}<br>loading %{customdata[0]:+.2f} · t %{customdata[1]:.1f}"
+                              "<br>adds %{x:+.1%} of yearly swing<extra></extra>", showlegend=False)
+    fig.add_vline(x=0, line=dict(color=NEUTRAL, width=1))
+    fig.update_layout(title="Style tilts on top of the market (orange = heavy)", bargap=0.35)
+    style(fig, height=380)
+    fig.update_xaxes(tickformat="+.0%", title_text="Yearly swing added (− = opposite direction)",
+                     showgrid=True)
+    fig.update_yaxes(showgrid=False, tickformat=None, nticks=len(Lp) + 1, type="category")
+    chart(fig, left)
+
+    sw = ev.sectors[ev.sectors > 0.005]
+    fig = go.Figure()
+    fig.add_bar(y=[F.SECTORS[s] for s in sw.index][::-1], x=sw.values[::-1], orientation="h",
+                marker_color=SERIES[0], text=[f"{v:.0%}" for v in sw.values[::-1]], textposition="outside",
+                cliponaxis=False, hovertemplate="%{y}: %{x:.1%}<extra></extra>", showlegend=False)
+    fig.update_layout(title=f"Your returns tracked this mix of sector funds (fit {ev.sector_r2:.0%})",
+                      bargap=0.35)
+    style(fig, height=380)
+    fig.update_xaxes(showgrid=False, showticklabels=False, range=[0, float(sw.max()) * 1.2])
+    fig.update_yaxes(showgrid=False, tickformat=None, nticks=len(sw) + 1, type="category")
+    chart(fig, right)
+
+    bh = fe.by_holding
+    if not bh.empty:
+        fig = go.Figure(go.Heatmap(z=bh.values, x=bh.columns, y=bh.index, zmid=0, colorscale=DIVERGING,
+                                   zmin=-2, zmax=2, xgap=3, ygap=3,
+                                   text=[[f"{v:+.2f}" for v in row] for row in bh.values],
+                                   texttemplate="%{text}", textfont=dict(size=11),
+                                   colorbar=dict(thickness=10, len=0.8),
+                                   hovertemplate="%{y} · %{x}: %{z:+.2f}<extra></extra>"))
+        fig.update_layout(title="Which holding drives which exposure (loadings; red = positive, blue = negative)")
+        fig.update_yaxes(autorange="reversed", showgrid=False)
+        chart(style(fig, height=max(300, 46 * len(bh) + 120)))
+
+    tbl = L.drop(columns=["heavy"]).rename(columns={"factor": "Factor", "loading": "Loading",
+                                                    "t-stat": "Confidence (t)", "yearly swing": "Yearly swing added",
+                                                    "risk share": "Share of your risk", "meaning": "What it means"})
+    st.dataframe(tbl.style.format({"Loading": "{:+.2f}", "Confidence (t)": "{:.1f}",
+                                   "Yearly swing added": "{:+.1%}", "Share of your risk": "{:.1%}"}),
+                 hide_index=True, width="stretch", column_config={
+                     "Loading": st.column_config.Column(help="How much your returns moved per 1% move in the "
+                                                             "factor. Style factors are measured on top of the market."),
+                     "Confidence (t)": st.column_config.Column(help="Above 2 (or below −2) means the tilt is "
+                                                                    "unlikely to be noise."),
+                     "Yearly swing added": st.column_config.Column(help="Loading × how much the factor itself "
+                                                                        "moves in a year."),
+                 })
+    with st.expander("How the factors are built"):
+        st.markdown("\n".join(f"- **{k}:** {v[0]}" + (f" minus {v[1]}" if v[1] else "") for k, v in F.FACTORS.items())
+                    + "\n\nStyle spreads have their own market sensitivity removed, so the Market loading "
+                      "equals your beta and the rest are tilts on top of it. Low-volatility and big-tech "
+                      "spreads overlap heavily with Value (correlation ~0.8) and are left out to keep the "
+                      "loadings stable; tech concentration shows up in the sector look-alike instead.")
+
+
+@st.cache_data(show_spinner="Loading the market…", ttl=3600)
+def cached_market_history(symbols: tuple[str, ...]):
+    from portfolio_engine import market as M
+    return M.history(list(symbols))
+
+
+@st.cache_data(show_spinner=False, ttl=6 * 3600)
+def cached_sector_weights():
+    from portfolio_engine import market as M
+    return M.sector_weights()
+
+
+@st.cache_data(show_spinner="Loading the sector's biggest companies…", ttl=6 * 3600)
+def cached_top_holdings(fund: str, n: int):
+    from portfolio_engine import market as M
+    th = M.top_holdings(fund, n)
+    caps = M.market_caps(th["symbol"].tolist())
+    th["market cap"] = th["symbol"].map(caps)
+    return th
+
+
+def _pct(v) -> str:
+    return "" if v != v else f"{v:+.2%}"
+
+
+def _returns_treemap(labels, values, rets, custom, title, height=420):
+    lim = max(0.005, float(np.nanmax(np.abs(rets)))) if len(rets) else 0.01
+    fig = go.Figure(go.Treemap(
+        labels=labels, parents=[""] * len(labels), values=values, customdata=custom,
+        marker=dict(colors=rets, colorscale=RETURNS, cmid=0, cmin=-lim, cmax=lim, line=dict(width=2, color=PAGE),
+                    pad=dict(t=2, l=2, r=2, b=2)),
+        texttemplate="<b>%{label}</b><br>%{customdata[0]}", textposition="middle center",
+        hovertemplate="<b>%{label}</b><br>%{customdata[1]}<br>%{customdata[0]}<extra></extra>",
+        tiling=dict(pad=2), sort=True))
+    fig.update_layout(title=title, margin=dict(l=4, r=4, t=44, b=4), height=height,
+                      paper_bgcolor="rgba(0,0,0,0)", font=dict(family=FONT, size=13))
+    return fig
+
+
+def market_tab() -> None:
+    from portfolio_engine import market as M
+    period = st.segmented_control("Period", list(M.PERIODS), default="1D", key="mkt_period",
+                                  label_visibility="collapsed") or "1D"
+    st.fragment(run_every=live_every())(_market_body)(period)
+
+
+def _market_body(period: str) -> None:
+    from portfolio_engine import market as M
+    from portfolio_engine.brokers.manual import yahoo_symbol
+    funds = list(M.SECTOR_FUNDS)
+    syms = tuple(list(M.INDICES) + funds)
+    try:
+        hist = cached_market_history(syms)
+        quotes, asof = cached_quotes(tuple(sorted(syms)))
+    except Exception as e:
+        st.error(f"Could not load market data: {e}")
+        return
+    rets = M.period_returns(hist, quotes)
+    asof_caption(asof)
+
+    cols = st.columns(len(M.INDICES))
+    for col, (sym, label) in zip(cols, M.INDICES.items()):
+        r = rets.loc[sym]
+        tile(col, label, f"${r['price']:,.2f}", delta=_pct(r[period]) + f" {M.PERIODS[period].lower()}",
+             help=f"{sym}, a fund that tracks the {label}.")
+
+    weights = cached_sector_weights()
+    sec = pd.DataFrame({"fund": funds, "sector": [M.SECTOR_FUNDS[f][0] for f in funds],
+                        "share of S&P 500": [weights.get(f, 1 / len(funds)) for f in funds]})
+    for k in M.PERIODS:
+        sec[k] = [rets.loc[f, k] for f in funds]
+    fig = _returns_treemap(sec["sector"], sec["share of S&P 500"], sec[period].values,
+                           np.column_stack([[_pct(v) for v in sec[period]],
+                                            [f"{w:.1%} of the S&P 500 · {f}" for w, f in
+                                             zip(sec["share of S&P 500"], sec["fund"])]]),
+                           f"S&P 500 sectors, sized by weight · {M.PERIODS[period]} (blue up, red down)")
+    chart(fig)
+
+    best, worst = sec.loc[sec[period].idxmax()], sec.loc[sec[period].idxmin()]
+    st.caption(f"{M.PERIODS[period]}: best **{best['sector']}** ({_pct(best[period])}), worst "
+               f"**{worst['sector']}** ({_pct(worst[period])}). Sector funds are the SPDR sector ETFs; "
+               "returns include dividends.")
+    table = sec.sort_values("share of S&P 500", ascending=False)
+    st.dataframe(table.style.format({"share of S&P 500": "{:.1%}"} | {k: "{:+.2%}" for k in M.PERIODS}),
+                 hide_index=True, width="stretch")
+
+    # ---- hone in on one sector
+    st.markdown("##### Hone in on a sector")
+    order = table["fund"].tolist()
+    pick = st.selectbox("Sector", order, format_func=lambda f: f"{M.SECTOR_FUNDS[f][0]} ({f})",
+                        key="mkt_sector")
+    n = 10
+    try:
+        th = cached_top_holdings(pick, n)
+    except Exception as e:
+        st.error(f"Could not load {pick}'s holdings: {e}")
+        return
+    members = tuple(th["symbol"])
+    try:
+        mh = cached_market_history(members + ("SPY", pick))
+        mq, _ = cached_quotes(tuple(sorted(members)))
+    except Exception as e:
+        st.error(f"Could not load prices: {e}")
+        return
+    mr = M.period_returns(mh[[c for c in members if c in mh.columns]], mq)
+    th = th.join(mr, on="symbol")
+    try:
+        mine = {yahoo_symbol(p.instrument) for p in read_holdings()[0].positions.values()}
+    except Exception:
+        mine = set()
+    th["you own"] = th["symbol"].isin(mine)
+
+    name_ = M.SECTOR_FUNDS[pick][0]
+    s1, s2, s3, s4 = st.columns(4)
+    tile(s1, name_, f"${rets.loc[pick, 'price']:,.2f}", delta=_pct(rets.loc[pick, period]),
+         help=f"{pick}, the SPDR {name_} fund.")
+    tile(s2, "Share of the S&P 500", f"{weights.get(pick, float('nan')):.1%}")
+    tile(s3, f"Top {n} companies' share of the sector", f"{th['weight'].sum():.0%}",
+         help="How concentrated the sector is in its biggest names.")
+    owned = th[th["you own"]]["symbol"].tolist()
+    tile(s4, "You own", ", ".join(owned) if owned else "none of these")
+
+    left, right = st.columns([3, 2])
+    fig = _returns_treemap(th["symbol"], th["weight"], th[period].values,
+                           np.column_stack([[_pct(v) for v in th[period]],
+                                            [f"{nm} · {w:.1%} of {pick}" + (" · you own it" if o else "")
+                                             for nm, w, o in zip(th["name"], th["weight"], th["you own"])]]),
+                           f"{name_}: biggest companies, sized by weight · {M.PERIODS[period]}", height=400)
+    chart(fig, left)
+
+    line = mh[[pick, "SPY"]].dropna().loc[pd.Timestamp.today() - pd.DateOffset(years=1):]
+    line = line / line.iloc[0] - 1
+    fig = go.Figure()
+    fig.add_scatter(x=line.index, y=line["SPY"], name="S&P 500 (SPY)", mode="lines",
+                    line=dict(width=2, color=NEUTRAL), hovertemplate="SPY %{y:+.1%}<extra></extra>")
+    fig.add_scatter(x=line.index, y=line[pick], name=f"{name_} ({pick})", mode="lines",
+                    line=dict(width=2, color=SERIES[0]), hovertemplate=f"{pick} %{{y:+.1%}}<extra></extra>")
+    fig.update_layout(title=f"{name_} vs. the S&P 500, last year", hovermode="x unified")
+    chart(style(fig, height=400).update_yaxes(tickformat="+.0%"), right)
+
+    show = th[["symbol", "name", "weight", "market cap", "price"] + list(M.PERIODS) + ["you own"]].copy()
+    show["market cap"] = show["market cap"] / 1e9
+    st.dataframe(show.style.format({"weight": "{:.1%}", "market cap": "${:,.0f}B", "price": "${:,.2f}"}
+                                   | {k: "{:+.2%}" for k in M.PERIODS}, na_rep="—"),
+                 hide_index=True, width="stretch",
+                 column_config={"weight": st.column_config.Column(f"weight in {pick}"),
+                                "you own": st.column_config.CheckboxColumn("you own")})
+    st.caption("Top 10 holdings of the sector fund. Market data from Yahoo Finance, which can be "
+               "delayed ~15 minutes. For information, not a recommendation.")
+
+
 def contribute_tab() -> None:
     from portfolio_engine.brokers.manual import yahoo_symbol
     from portfolio_engine.contribute import (DAYS_BETWEEN, FREQUENCIES, METHODS, plan_contribution,
@@ -1128,11 +1397,16 @@ h3.selectbox("Refresh every", [15, 30, 60, 300], index=1, key="live_every",
              format_func=lambda s: f"{s}s" if s < 60 else f"{s // 60} min",
              disabled=not st.session_state.get("live_on", True))
 st.caption("Local and view-only. Runs on 127.0.0.1; there is no button that places orders.")
-tab_r, tab_k, tab_c, tab_a = st.tabs(["Research", "Holdings risk", "Contribute", "Account"])
+tab_m, tab_r, tab_k, tab_e, tab_c, tab_a = st.tabs(["Market", "Research", "Holdings risk", "Exposure",
+                                                    "Contribute", "Account"])
+with tab_m:
+    market_tab()
 with tab_r:
     research_tab()
 with tab_k:
     risk_tab()
+with tab_e:
+    exposure_tab()
 with tab_c:
     contribute_tab()
 with tab_a:

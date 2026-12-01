@@ -51,6 +51,7 @@ pe dashboard                 # opens http://127.0.0.1:8501
 
 A local, **view-only** Streamlit app:
 - **Research tab:** growth-of-$1 and drawdown charts for each optimizer, the stats table, today's weights compared with each holding's share of risk, weights over time, a Monte Carlo range chart with monthly contributions, and rolling signal quality (shown with 5 or more assets).
+- **Market tab:** a Robinhood-style overview. It shows the S&P 500, Nasdaq 100, Dow and Russell 2000, and a map of the 11 S&P 500 sectors sized by their weight and colored by return (today, 1W, 1M, 3M, YTD, 1Y). Pick a sector to see its biggest companies with weights, market caps and returns, which ones you own, and the sector compared with the S&P 500 over the past year. The sectors are the SPDR sector ETFs, and their biggest companies are each fund's current top holdings.
 - **Live prices:** with the header toggle on, the Holdings risk and Account tabs re-price `holdings.yaml` every 15 s to 5 min and show today's gain or loss. Quotes come from Yahoo Finance and can be about 15 minutes delayed.
 - **Research tab → My holdings:** backtests your current dollar weights ("your mix") against every optimizer on the same holdings. It then tests what adding new money to one diversifier (bonds, gold, international stocks, sectors and more) would have done to volatility, beta, drawdown and concentration. It also shows a risk-balanced reweighting of what you already own. This is analysis of past data, not a recommendation. For any strategy, **How to get there** shows two paths from your current holdings. **Buy only:** the exact new money needed, how many contributions at your budget get you within a few points, and your next contribution. **Rebalance now:** the sell and buy list.
 - **Never-sell backtests** (Research tab, on by default): every strategy starts from your current mix and is steered only by buying with a fixed contribution each month, week or quarter. Nothing is ever sold, matching how the Contribute tab and `pe contribute` work. It reports time-weighted returns, the account value in dollars, beta to SPY, and how far the actual mix drifted from each target. An **Exposure vs. return** chart plots each strategy's return against its beta, volatility or worst drop.
@@ -106,6 +107,19 @@ pe --broker manual run                     # same list; type DONE after placing 
 - Typing `DONE` updates `holdings.yaml` with **estimated** fills and writes the run to the ledger. Then correct cash and quantities to what the app shows.
 - Nothing contacts the brokerage. `pe order` is turned off in this mode.
 - The dashboard's Account tab has a **Manual (holdings file)** source.
+
+### Factor exposure
+
+Which broad forces your holdings move with, from the same `holdings.yaml`:
+
+```bash
+pe exposure                 # 3 years, cash counted
+pe exposure --years 5 --exclude-cash
+```
+
+It regresses daily returns on ETF-built factors: Market (SPY), Size (IWM−SPY), Value (IWD−IWF), Momentum (MTUM−SPY), Quality (QUAL−SPY), Rates (IEF), Commodities (DBC), Gold (GLD) and the US dollar (UUP). Style spreads have their own market sensitivity removed, so the Market loading equals your beta and the rest are tilts on top of it.
+
+An exposure is flagged **heavy** when it's statistically clear (|t| ≥ 2) *and* adds at least 2.5 points of yearly swing. It also shows each holding's loadings and a sector look-alike: the long-only mix of sector funds that best tracked your returns (returns-based style analysis). The dashboard's **Exposure** tab shows the same results.
 
 ### Contribution planner
 

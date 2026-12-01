@@ -457,3 +457,50 @@ def diversification_view(hr: HoldingsRisk, prices: pd.DataFrame, amount: float,
     rebalanced = pd.DataFrame(reb).reindex(held)
     rebalanced.attrs["vol"] = {k: portfolio_vol(w.reindex(held).fillna(0), cov) for k, w in reb.items()}
     return DiversifyView(current, cand, rebalanced, amount)
+
+
+# ------------------------------------------------------------------ factor exposure
+
+@dataclass
+class ExposureView:
+    factors: object                 # research.factors.FactorExposure
+    sectors: pd.Series              # sector look-alike weights
+    sector_r2: float
+    covered: list[str]              # holdings measured
+    excluded: list[str]             # holdings without enough history
+    invested_share: float           # 1.0 when cash isn't counted
+    start: pd.Timestamp
+    end: pd.Timestamp
+
+
+def exposure_tickers(snap: Snapshot) -> list[str]:
+    from ..research import factors as F
+    return list(dict.fromkeys(holdings_symbols(snap) + F.factor_tickers() + list(F.SECTORS)))
+
+
+def exposure_view(snap: Snapshot, prices: pd.DataFrame, *, lookback: int = 756,
+                  include_cash: bool = True) -> ExposureView:
+    """Factor loadings and sector look-alike for today's holdings, weights held fixed.
+    With `include_cash`, cash is a zero-return holding, so every loading is scaled by
+    the invested share (the whole account's exposure)."""
+    from ..research import factors as F
+    px = prices.loc[prices["SPY"].notna()].ffill().iloc[-(lookback + 1):]
+    r = px.pct_change().iloc[1:]
+    vals = {}
+    for p in snap.positions.values():
+        if p.value > 0:
+            vals[_price_symbol(p.instrument)] = vals.get(_price_symbol(p.instrument), 0) + p.value
+    held = [s for s in vals if s in r.columns and r[s].notna().sum() >= MIN_HISTORY]
+    excluded = [s for s in vals if s not in held]
+    if not held:
+        raise ValueError("none of the holdings has enough price history to measure")
+    w = pd.Series({s: vals[s] for s in held})
+    invested = float(w.sum())
+    share = invested / (invested + snap.cash) if include_cash and snap.cash > 0 else 1.0
+    rets = r[held].dropna()
+    port = (rets @ (w / invested)) * share
+    fx = F.factor_returns(px).reindex(rets.index).dropna()
+    fe = F.factor_exposure(port, rets, fx)
+    sectors = [c for c in F.SECTORS if c in r.columns and r[c].notna().sum() >= MIN_HISTORY]
+    sw, r2 = F.style_analysis(port / share, r[sectors].dropna())      # look-alike of what's invested
+    return ExposureView(fe, sw, r2, held, excluded, share, rets.index[0], rets.index[-1])

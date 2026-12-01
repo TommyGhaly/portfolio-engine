@@ -285,6 +285,47 @@ def cmd_risk(args) -> int:
     return 0
 
 
+def cmd_exposure(args) -> int:
+    """Which market factors and sectors your holdings file moves with. Read-only."""
+    from datetime import date
+
+    from .brokers.manual import ManualBroker
+    from .dashboard.views import exposure_tickers, exposure_view, fetch_holdings_prices
+    from .research import factors as F
+    from .research.data import DataError
+
+    b = ManualBroker(args.holdings or "holdings.yaml")
+    b.connect(readonly=True)
+    try:
+        snap = b.snapshot([])
+    finally:
+        b.disconnect()
+    start = date(date.today().year - args.years - 1, 1, 1).isoformat()
+    try:
+        prices, _ = fetch_holdings_prices(exposure_tickers(snap), "SPY", start)
+        ev = exposure_view(snap, prices, lookback=252 * args.years, include_cash=not args.exclude_cash)
+    except (DataError, ValueError) as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 2
+    fe = ev.factors
+    print(f"Factor exposure, {ev.start:%Y-%m-%d} to {ev.end:%Y-%m-%d}"
+          + (" (cash counted)" if ev.invested_share < 1 else "") + "\n")
+    print(f"{'factor':<13}{'loading':>9}{'t':>7}{'swing/yr':>10}{'risk':>7}  meaning")
+    for _, r in fe.loadings.iterrows():
+        flag = " <- heavy" if r["heavy"] else ""
+        print(f"{r['factor']:<13}{r['loading']:>+9.2f}{r['t-stat']:>7.1f}{r['yearly swing']:>+10.1%}"
+              f"{r['risk share']:>7.1%}  {r['meaning']}{flag}")
+    print(f"\nFactors explain {fe.r2:.0%} of daily moves; {fe.specific_share:.0%} is company-specific.")
+    print("\nBehaves like this mix of sector funds (fit "
+          f"{ev.sector_r2:.0%}):")
+    for sym, wt in ev.sectors[ev.sectors > 0.005].items():
+        print(f"  {F.SECTORS[sym]:<24}{wt:>6.0%}")
+    if ev.excluded:
+        print(f"\nLeft out (too little history): {', '.join(ev.excluded)}")
+    print("\nPast data, not a forecast.")
+    return 0
+
+
 def cmd_contribute(args) -> int:
     """Split a budget across your holdings file: dollars and shares per stock. Read-only."""
     from datetime import date
@@ -378,6 +419,10 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--years", type=int, default=3, help="years of daily history to measure over")
     r.add_argument("--exclude-cash", action="store_true", help="measure invested holdings only")
 
+    x = sub.add_parser("exposure", help="which factors and sectors your holdings move with (read-only)")
+    x.add_argument("--years", type=int, default=3)
+    x.add_argument("--exclude-cash", action="store_true", help="invested holdings only")
+
     c = sub.add_parser("contribute", help="split a budget across your holdings (dollars + shares)")
     c.add_argument("budget", type=float)
     c.add_argument("--method", default="current",
@@ -410,6 +455,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_dashboard(args)
         if args.cmd == "risk":
             return cmd_risk(args)
+        if args.cmd == "exposure":
+            return cmd_exposure(args)
         if args.cmd == "contribute":
             return cmd_contribute(args)
         cfg = load_config(Path(args.config))
