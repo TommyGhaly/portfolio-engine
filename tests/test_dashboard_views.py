@@ -70,3 +70,45 @@ def test_ledger_view(tmp_path):
     runs, fills = V.ledger_view(p)
     assert runs["orders"].tolist() == [2] and fills["status"].tolist() == ["Filled"]
     assert all(df.empty for df in V.ledger_view(tmp_path / "missing.jsonl"))
+
+
+# ------------------------------------------------------------------ holdings risk
+
+def _risk_setup(prices, cash=100.0):
+    px = prices.copy()
+    px.columns = ["SPY", "AAA", "BBB", "CCC", "DDD"]
+    held = [(Instrument("AAA"), 3), (Instrument("BBB"), 2), (Instrument("SPY"), 1)]
+    pos = {i.key: Position(i, q, float(px[i.symbol].iloc[-1])) for i, q in held}
+    priv = Instrument("PRIV")
+    pos[priv.key] = Position(priv, 7, 10.0)          # private company: priced, no history
+    return px, Snapshot(cash=cash, positions=pos)
+
+
+def test_holdings_risk_math(prices):
+    px, snap = _risk_setup(prices)
+    hr = V.holdings_risk(snap, px)
+    t = hr.table.set_index("symbol")
+    assert t.loc["SPY", "beta to SPY"] == pytest.approx(1)           # benchmark vs itself
+    assert t["weight"].sum() == pytest.approx(1)
+    assert t["risk share"].sum() == pytest.approx(1)
+    # portfolio beta is the value-weighted average of holding betas
+    assert hr.stats["beta"] == pytest.approx((t["weight"] * t["beta to SPY"]).sum())
+    assert hr.stats["cvar_1d"] >= hr.stats["var_1d"] > 0
+    assert hr.stats["max drawdown"] <= 0
+    assert hr.total_value == pytest.approx(hr.measured_value + 100 + 70)
+
+
+def test_holdings_risk_reports_unmeasurable_holdings(prices):
+    px, snap = _risk_setup(prices)
+    hr = V.holdings_risk(snap, px)
+    assert hr.excluded.to_dict("records") == [
+        {"symbol": "PRIV", "value $": 70.0, "reason": "no public price history"}]
+    # cash dilutes risk; the unmeasured holding is not assumed riskless
+    share = hr.measured_value / (hr.measured_value + 100)
+    assert hr.stats["vol with cash"] == pytest.approx(hr.stats["annual vol"] * share)
+
+
+def test_holdings_risk_needs_benchmark(prices):
+    px, snap = _risk_setup(prices)
+    with pytest.raises(ValueError, match="benchmark"):
+        V.holdings_risk(snap, px.drop(columns="SPY"))

@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
@@ -17,29 +18,58 @@ from portfolio_engine.research.data import DataError, download, synthetic_prices
 from portfolio_engine.research.optimize import OPTIMIZERS
 from portfolio_engine.research.risk import COV_MODELS
 
-# ---------------------------------------------------------------- palette (validated reference instance)
-SURFACE, INK, INK2, GRID = "#fcfcfb", "#0b0b0b", "#52514e", "#e6e5e0"
-SERIES = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948"]
-METHOD_COLOR = {m: SERIES[i] for i, m in enumerate(OPTIMIZERS)}      # fixed by entity, never by rank
-BLUE = {"100": "#cde2fb", "200": "#9ec5f4", "300": "#6da7ec", "450": "#2a78d6", "600": "#184f95"}
-NEUTRAL = "#8a8983"
-
 st.set_page_config(page_title="Portfolio Engine", page_icon="📈", layout="wide")
+
+# ---------------------------------------------------------------- palette (validated reference instance)
+# Light and dark are separately chosen steps of the same hues, not an automatic inversion.
+# Streamlit reruns this script on every interaction, so the active theme is re-read each time.
+DARK = getattr(getattr(st.context, "theme", None), "type", "light") == "dark"
+if DARK:
+    PAGE = "#1a1a19"                 # matches [theme.dark] backgroundColor
+    SERIES = ["#3987e5", "#d95926", "#199e70", "#c98500", "#d55181", "#0ca30c", "#9085e9", "#e66767"]
+    NEUTRAL, MEDIAN = "#8f8d84", "#9ec5f4"
+    BAND = ("rgba(57,135,229,0.16)", "rgba(57,135,229,0.34)")
+    DIVERGING = [[0.0, "#6da7ec"], [0.25, "#2f5f99"], [0.5, "#383835"], [0.75, "#a04a4a"], [1.0, "#e66767"]]
+else:
+    PAGE = "#f6f5f1"                 # matches [theme.light] backgroundColor
+    SERIES = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948"]
+    NEUTRAL, MEDIAN = "#a3a199", "#184f95"
+    BAND = ("rgba(42,120,214,0.12)", "rgba(42,120,214,0.28)")
+    # Diverging blue <-> red, gray midpoint, equal steps per arm (correlation: red = move together)
+    DIVERGING = [[0.0, "#184f95"], [0.25, "#6da7ec"], [0.5, "#f0efec"], [0.75, "#f09a99"], [1.0, "#e34948"]]
+METHOD_COLOR = {m: SERIES[i] for i, m in enumerate(OPTIMIZERS)}      # fixed by entity, never by rank
+FONT = "Source Sans, -apple-system, sans-serif"   # match Streamlit's text
 
 
 def style(fig: go.Figure, *, height: int = 380, pct_y: bool = False, money_y: bool = False) -> go.Figure:
+    """Quiet chart chrome: transparent background (the card shows through), faint grid,
+    no axis lines, so the data is the only thing with contrast. Text, grid and hover
+    colors are left to Streamlit's Plotly theme, which re-colors them in the browser
+    when you switch light/dark without a rerun; data colors come from our palette."""
     fig.update_layout(
-        height=height, margin=dict(l=8, r=8, t=40, b=8), paper_bgcolor=SURFACE, plot_bgcolor=SURFACE,
-        font=dict(color=INK2, size=12), hoverlabel=dict(bgcolor="white", font_color=INK),
+        height=height, margin=dict(l=8, r=8, t=44, b=8),
+        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+        font=dict(family=FONT, size=12),
+        title=dict(font=dict(family=FONT, size=15), x=0, xanchor="left", y=0.98),
         # legend below the plot so it can never cover data
-        legend=dict(orientation="h", yanchor="top", y=-0.12, x=0, font=dict(color=INK2),
-                    bgcolor="rgba(0,0,0,0)"),
+        legend=dict(orientation="h", yanchor="top", y=-0.12, x=0, bgcolor="rgba(0,0,0,0)"),
     )
-    fig.update_traces(selector=dict(type="bar"), marker_cornerradius=4)
-    fig.update_xaxes(showgrid=False, linecolor=GRID, tickfont=dict(color=INK2))
-    fig.update_yaxes(gridcolor=GRID, zeroline=False, tickfont=dict(color=INK2),
+    fig.update_traces(selector=dict(type="bar"), marker_cornerradius=4, marker_line_width=0)
+    fig.update_xaxes(showgrid=False, showline=False, ticks="", automargin=True)
+    fig.update_yaxes(gridwidth=1, zeroline=False, showline=False, ticks="", nticks=6, automargin=True,
                      tickformat=".0%" if pct_y else ("$,.0f" if money_y else None))
     return fig
+
+
+def chart(fig: go.Figure, where=st) -> None:
+    """Every chart sits in its own bordered card."""
+    with where.container(border=True):
+        st.plotly_chart(fig, use_container_width=True, theme="streamlit",
+                        config={"displayModeBar": False})     # no floating toolbar over the plot
+
+
+def tile(where, label, value, **kw) -> None:
+    where.metric(label, value, border=True, **kw)
 
 
 def money(x: float) -> str:
@@ -114,10 +144,10 @@ def research_tab() -> None:
     best = rv.stats["Sharpe"].idxmax()
     shallow = rv.stats["MaxDD"].idxmax()
     t1, t2, t3, t4 = st.columns(4)
-    t1.metric("Period", f"{rv.equity.index[0]:%Y}–{rv.equity.index[-1]:%Y}")
-    t2.metric("Assets", f"{prices.shape[1]}")
-    t3.metric(f"Best Sharpe · {best}", f"{rv.stats.loc[best, 'Sharpe']:.2f}")
-    t4.metric(f"Shallowest drawdown · {shallow}", f"{rv.stats.loc[shallow, 'MaxDD']:.1%}")
+    tile(t1, "Period", f"{rv.equity.index[0]:%Y}–{rv.equity.index[-1]:%Y}")
+    tile(t2, "Assets", f"{prices.shape[1]}")
+    tile(t3, f"Best Sharpe · {best}", f"{rv.stats.loc[best, 'Sharpe']:.2f}")
+    tile(t4, f"Shallowest drawdown · {shallow}", f"{rv.stats.loc[shallow, 'MaxDD']:.1%}")
 
     # --- growth + drawdown
     left, right = st.columns(2)
@@ -127,7 +157,7 @@ def research_tab() -> None:
                         line=dict(width=2, color=METHOD_COLOR[m]),
                         hovertemplate=f"{m}: %{{y:$.2f}}<extra></extra>")
     fig.update_layout(title="Growth of $1", hovermode="x unified")
-    left.plotly_chart(style(fig, money_y=False).update_yaxes(tickprefix="$"), use_container_width=True)
+    chart(style(fig, money_y=False).update_yaxes(tickprefix="$"), left)
 
     fig = go.Figure()
     for m in methods:
@@ -135,7 +165,7 @@ def research_tab() -> None:
                         line=dict(width=2, color=METHOD_COLOR[m]),
                         hovertemplate=f"{m}: %{{y:.1%}}<extra></extra>")
     fig.update_layout(title="Drawdown from peak", hovermode="x unified")
-    right.plotly_chart(style(fig, pct_y=True), use_container_width=True)
+    chart(style(fig, pct_y=True), right)
 
     # --- stats table
     st.markdown("##### Performance")
@@ -150,7 +180,7 @@ def research_tab() -> None:
     a1, a2 = st.columns([1, 3])
     pick = a1.selectbox("Method", methods, index=methods.index("hrp") if "hrp" in methods else 0)
     alloc = V.current_allocation(prices, pick, cov_model=cov, max_weight=max_w, alpha_weights=dict(alpha))
-    a1.metric("Expected annual vol", f"{alloc.attrs['vol']:.1%}")
+    tile(a1, "Expected annual vol", f"{alloc.attrs['vol']:.1%}")
     if alloc.attrs["uses_forecasts"]:
         a1.caption("This method relies on return forecasts, which are noisy.")
 
@@ -161,17 +191,17 @@ def research_tab() -> None:
                 hovertemplate="%{x}: %{y:.1%} of risk<extra></extra>")
     fig.update_layout(title=f"Today's {pick} weights vs. where the risk comes from",
                       barmode="group", bargap=0.35, bargroupgap=0.08)
-    a2.plotly_chart(style(fig, pct_y=True, height=340), use_container_width=True)
+    chart(style(fig, pct_y=True, height=340), a2)
 
     w = rv.weights[pick]
     fig = go.Figure()
     for i, col in enumerate(w.columns):
         fig.add_scatter(x=w.index, y=w[col], name=col, mode="lines", stackgroup="w",
-                        line=dict(width=0.5, color=SURFACE),
+                        line=dict(width=2, color=PAGE),
                         fillcolor=SERIES[i % len(SERIES)] if i < len(SERIES) else NEUTRAL,
                         hovertemplate=f"{col}: %{{y:.1%}}<extra></extra>")
     fig.update_layout(title=f"{pick} weights at each rebalance", hovermode="x unified")
-    st.plotly_chart(style(fig, pct_y=True, height=320), use_container_width=True)
+    chart(style(fig, pct_y=True, height=320))
     if len(w.columns) > len(SERIES):
         st.caption("Assets beyond the eighth share a neutral gray; see the table above for exact weights.")
 
@@ -189,25 +219,25 @@ def research_tab() -> None:
     yrs = bands.index / 12
     fig = go.Figure()
     fig.add_scatter(x=yrs, y=bands["p95"], line=dict(width=0), showlegend=False, hoverinfo="skip")
-    fig.add_scatter(x=yrs, y=bands["p5"], fill="tonexty", fillcolor=BLUE["100"], line=dict(width=0),
+    fig.add_scatter(x=yrs, y=bands["p5"], fill="tonexty", fillcolor=BAND[0], line=dict(width=0),
                     name="5th–95th percentile", hoverinfo="skip")
     fig.add_scatter(x=yrs, y=bands["p75"], line=dict(width=0), showlegend=False, hoverinfo="skip")
-    fig.add_scatter(x=yrs, y=bands["p25"], fill="tonexty", fillcolor=BLUE["200"], line=dict(width=0),
+    fig.add_scatter(x=yrs, y=bands["p25"], fill="tonexty", fillcolor=BAND[1], line=dict(width=0),
                     name="25th–75th percentile", hoverinfo="skip")
-    fig.add_scatter(x=yrs, y=bands["p50"], name="Median", line=dict(width=2, color=BLUE["600"]),
+    fig.add_scatter(x=yrs, y=bands["p50"], name="Median", line=dict(width=2, color=MEDIAN),
                     hovertemplate="Year %{x:.1f}<br>Median %{y:$,.0f}<extra></extra>")
     fig.add_scatter(x=yrs, y=bands["contributed"], name="Total contributed",
-                    line=dict(width=2, color=INK2, dash="dash"),
+                    line=dict(width=2, color=NEUTRAL, dash="dash"),
                     hovertemplate="Contributed %{y:$,.0f}<extra></extra>")
     fig.update_layout(title=f"Range of outcomes using today's {pick} weights", hovermode="x unified")
-    fig.update_xaxes(title_text="Years", title_font=dict(color=INK2))
-    st.plotly_chart(style(fig, money_y=True, height=380), use_container_width=True)
+    fig.update_xaxes(title_text="Years")
+    chart(style(fig, money_y=True, height=380))
 
     m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Contributed", money(summ["contributed"]))
-    m2.metric("Median outcome", money(summ["p50"]))
-    m3.metric("Bad case (5th pct)", money(summ["p5"]))
-    m4.metric("Chance below contributed", f"{summ['prob_below_contributed']:.1%}")
+    tile(m1, "Contributed", money(summ["contributed"]))
+    tile(m2, "Median outcome", money(summ["p50"]))
+    tile(m3, "Bad case (5th pct)", money(summ["p5"]))
+    tile(m4, "Chance below contributed", f"{summ['prob_below_contributed']:.1%}")
     st.caption("Simulations resample the past; they are not forecasts.")
 
     # --- signal quality
@@ -225,7 +255,7 @@ def research_tab() -> None:
         fig.add_hline(y=0, line=dict(color=NEUTRAL, width=1))
         fig.update_layout(title="Rolling information coefficient (signal vs. next month's returns)",
                           hovermode="x unified")
-        st.plotly_chart(style(fig, height=320), use_container_width=True)
+        chart(style(fig, height=320))
         st.dataframe(summary.style.format({"mean_ic": "{:.3f}", "ic_ir": "{:.2f}", "hit_rate": "{:.0%}",
                                            "n": "{:.0f}"}), use_container_width=True)
         st.caption("IC above zero means the signal ranked assets in the right order. With few assets it is noisy.")
@@ -323,10 +353,10 @@ def account_tab() -> None:
     if av.halted:
         st.error("Kill switch is ON. `pe run` and `pe order` will refuse to trade. Run `pe resume` to clear.")
     k1, k2, k3, k4 = st.columns(4)
-    k1.metric("Spendable cash", money(av.cash))
-    k2.metric("Investable after buffer", money(av.investable))
-    k3.metric("Targeted holdings", money(av.drift["value $"].sum()))
-    k4.metric("Kill switch", "ON" if av.halted else "Off")
+    tile(k1, "Spendable cash", money(av.cash))
+    tile(k2, "Investable after buffer", money(av.investable))
+    tile(k3, "Targeted holdings", money(av.drift["value $"].sum()))
+    tile(k4, "Kill switch", "ON" if av.halted else "Off")
 
     left, right = st.columns([3, 2])
     d = av.drift
@@ -337,7 +367,7 @@ def account_tab() -> None:
                 hovertemplate="%{x} now: %{y:.1%}<extra></extra>")
     fig.update_layout(title="Current vs. target (share of targeted holdings + investable cash)",
                       barmode="group", bargap=0.35, bargroupgap=0.08)
-    left.plotly_chart(style(fig, pct_y=True, height=340), use_container_width=True)
+    chart(style(fig, pct_y=True, height=340), left)
     right.markdown("##### Drift")
     right.dataframe(d.style.format({"target %": "{:.1f}%", "current %": "{:.1f}%", "value $": "${:,.2f}",
                                     "target $": "${:,.2f}", "gap $": "${:,.2f}"}),
@@ -377,10 +407,122 @@ def account_tab() -> None:
 
 # ---------------------------------------------------------------- layout
 
+@st.cache_data(show_spinner="Downloading price history…", ttl=3600)
+def cached_holdings_prices(symbols: tuple[str, ...], benchmark: str, start: str):
+    return V.fetch_holdings_prices(list(symbols), benchmark, start)
+
+
+def risk_tab() -> None:
+    c1, c2, c3 = st.columns([2, 1, 1])
+    hf = c1.text_input("Holdings file", "holdings.yaml",
+                       help="Same file as manual mode. Enter cash and quantities from your app.")
+    bench = c2.text_input("Benchmark", "SPY").strip().upper() or "SPY"
+    years = c3.selectbox("Measure over", [1, 2, 3, 5], index=2, format_func=lambda y: f"{y} years")
+
+    from portfolio_engine.brokers.manual import ManualBroker
+    b = ManualBroker(hf)
+    try:
+        b.connect(readonly=True)
+        snap = b.snapshot([])
+    except ConfigError as e:
+        st.info(str(e))
+        return
+    except Exception as e:
+        st.error(f"Could not price the holdings file: {e}")
+        return
+    finally:
+        b.disconnect()
+
+    start = f"{pd.Timestamp.today().year - years - 1}-01-01"
+    try:
+        prices, _ = cached_holdings_prices(tuple(V.holdings_symbols(snap)), bench, start)
+        hr = V.holdings_risk(snap, prices, benchmark=bench, lookback=252 * years)
+    except (DataError, ImportError, ValueError) as e:
+        st.error(str(e))
+        return
+    s = hr.stats
+    st.caption(f"Today's holdings with today's weights held fixed, measured on daily returns from "
+               f"{s['start']:%b %Y} to {s['end']:%b %Y}. Past behaviour, not a forecast.")
+
+    t1, t2, t3, t4, t5 = st.columns(5)
+    tile(t1, "Total value", money(hr.total_value))
+    tile(t2, "Annual volatility", f"{s['annual vol']:.1%}", help=f"{bench}: {s['benchmark vol']:.1%}")
+    tile(t3, f"Beta to {bench}", f"{s['beta']:.2f}",
+              help=f"If {bench} moves 1%, these holdings have tended to move about {s['beta']:.2f}%.")
+    tile(t4, f"Bad day ({s['level']:.0%} VaR)", money(s["var_1d"] * hr.measured_value),
+              help=f"1 day in 20 lost at least {s['var_1d']:.2%}. Average loss on those days "
+                   f"(CVaR): {s['cvar_1d']:.2%}, about {money(s['cvar_1d'] * hr.measured_value)}.")
+    tile(t5, "Max drawdown", f"{s['max drawdown']:.1%}", help=f"{bench}: {s['benchmark max drawdown']:.1%}")
+
+    t = hr.table
+    left, right = st.columns(2)
+    fig = go.Figure()
+    fig.add_bar(x=t["symbol"], y=t["weight"], name="Share of dollars", marker_color=SERIES[0],
+                hovertemplate="%{x}: %{y:.1%} of dollars<extra></extra>")
+    fig.add_bar(x=t["symbol"], y=t["risk share"], name="Share of risk", marker_color=SERIES[1],
+                hovertemplate="%{x}: %{y:.1%} of risk<extra></extra>")
+    fig.update_layout(title="Where the money is vs. where the risk is", barmode="group",
+                      bargap=0.35, bargroupgap=0.08)
+    chart(style(fig, pct_y=True, height=360), left)
+
+    g = hr.growth
+    fig = go.Figure()
+    fig.add_scatter(x=g.index, y=g[bench], name=bench, mode="lines", line=dict(width=2, color=NEUTRAL),
+                    hovertemplate=f"{bench}: %{{y:$.2f}}<extra></extra>")
+    fig.add_scatter(x=g.index, y=g["Your holdings"], name="Your holdings", mode="lines",
+                    line=dict(width=2, color=SERIES[0]),
+                    hovertemplate="Your holdings: %{y:$.2f}<extra></extra>")
+    fig.update_layout(title=f"Growth of $1: today's mix vs. {bench}", hovermode="x unified")
+    chart(style(fig, height=360).update_yaxes(tickprefix="$"), right)
+
+    left, right = st.columns([2, 3])
+    c = hr.corr
+    z = c.values.copy()
+    np.fill_diagonal(z, np.nan)            # a holding vs itself is always 1; blank it so it doesn't shout
+    fig = go.Figure(go.Heatmap(z=z, x=c.columns, y=c.index, zmin=-1, zmax=1, colorscale=DIVERGING,
+                               xgap=3, ygap=3, text=[[f"{v:.2f}" if v == v else "" for v in row] for row in z],
+                               texttemplate="%{text}",
+                               hoverongaps=False,
+                               textfont=dict(size=12), colorbar=dict(thickness=10, len=0.8),
+                               hovertemplate="%{y} vs %{x}: %{z:.2f}<extra></extra>"))
+    fig.update_layout(title="Correlation of daily returns")
+    fig.update_yaxes(autorange="reversed", showgrid=False)
+    chart(style(fig, height=360), left)
+
+    right.markdown("##### Per holding")
+    right.dataframe(t.style.format({"value $": "${:,.2f}", "weight": "{:.1%}", "annual vol": "{:.1%}",
+                                    f"beta to {bench}": "{:.2f}", f"corr to {bench}": "{:.2f}",
+                                    "risk share": "{:.1%}"}),
+                    hide_index=True, use_container_width=True)
+    right.caption(f"{s['systematic share']:.0%} of the variance comes from moving with {bench}; the rest "
+                  f"is specific to these companies. Including {money(hr.cash)} cash: volatility "
+                  f"{s['vol with cash']:.1%}, beta {s['beta with cash']:.2f}.")
+
+    if not hr.excluded.empty:
+        st.markdown("##### Not in the risk numbers")
+        st.dataframe(hr.excluded.style.format({"value $": "${:,.2f}"}), hide_index=True,
+                     use_container_width=True)
+        st.caption("These count toward total value but have no public price history to measure. "
+                   "The risk figures above cover only the measured holdings.")
+
+    with st.expander("What these mean"):
+        st.markdown(
+            f"- **Volatility:** typical yearly swing (one standard deviation of annual returns).\n"
+            f"- **Beta:** market exposure. 1.0 moves like {bench}; above 1 amplifies it.\n"
+            f"- **Share of risk:** each holding's contribution to total variance. It's weight × how "
+            f"much the holding moves with the whole portfolio, so a volatile stock can be most of "
+            f"the risk without being most of the money.\n"
+            f"- **VaR / CVaR:** from the actual daily returns in the window, not a normal-distribution "
+            f"assumption.\n"
+            f"- **Correlation:** red cells move together (little diversification); blue cells offset.")
+
+
 st.title("Portfolio Engine")
 st.caption("Local and view-only. Runs on 127.0.0.1; there is no button that places orders.")
-tab_r, tab_a = st.tabs(["Research", "Account"])
+tab_r, tab_k, tab_a = st.tabs(["Research", "Holdings risk", "Account"])
 with tab_r:
     research_tab()
+with tab_k:
+    risk_tab()
 with tab_a:
     account_tab()

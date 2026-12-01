@@ -2,7 +2,7 @@
 
 Account:        status | plan | run | order | halt | resume
                 (IBKR over its API, or `--broker manual` for apps with no API, e.g. Robinhood)
-Research:       backtest | simulate | optimize
+Research:       backtest | simulate | optimize | risk (your holdings)
 """
 from __future__ import annotations
 
@@ -225,6 +225,62 @@ def cmd_research(args) -> int:
     return rcli.dispatch(args)
 
 
+def cmd_risk(args) -> int:
+    """Risk of your current holdings (from the manual holdings file). Read-only."""
+    from datetime import date
+
+    from .brokers.manual import ManualBroker
+    from .dashboard.views import fetch_holdings_prices, holdings_risk, holdings_symbols
+    from .research.data import DataError
+
+    broker = ManualBroker(args.holdings or "holdings.yaml")
+    broker.connect(readonly=True)
+    try:
+        snap = broker.snapshot([])
+    finally:
+        broker.disconnect()
+    start = date(date.today().year - args.years - 1, 1, 1).isoformat()
+    try:
+        prices, _ = fetch_holdings_prices(holdings_symbols(snap), args.benchmark, start)
+        hr = holdings_risk(snap, prices, benchmark=args.benchmark, lookback=252 * args.years)
+    except (DataError, ValueError) as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 2
+    s, b = hr.stats, hr.benchmark
+    print(f"Holdings risk, {s['start']:%Y-%m-%d} to {s['end']:%Y-%m-%d} ({s['days']} trading days), "
+          f"today's weights held fixed\n")
+    print(f"Total value ${hr.total_value:,.2f}   measured holdings ${hr.measured_value:,.2f}   "
+          f"cash ${hr.cash:,.2f}\n")
+    lvl = f"{s['level']:.0%}"
+    for label, v, fmt in [
+        ("Annual volatility", s["annual vol"], "{:.1%}"),
+        (f"  {b} for comparison", s["benchmark vol"], "{:.1%}"),
+        (f"Beta to {b}", s["beta"], "{:.2f}"),
+        (f"Correlation to {b}", s["corr to benchmark"], "{:.2f}"),
+        ("Share of variance from the market", s["systematic share"], "{:.0%}"),
+        (f"1-day VaR {lvl}", s["var_1d"], "{:.2%}"),
+        (f"1-day CVaR {lvl}", s["cvar_1d"], "{:.2%}"),
+        ("Max drawdown in window", s["max drawdown"], "{:.1%}"),
+        (f"  {b} for comparison", s["benchmark max drawdown"], "{:.1%}"),
+        ("Volatility incl. cash", s["vol with cash"], "{:.1%}"),
+        ("Beta incl. cash", s["beta with cash"], "{:.2f}"),
+    ]:
+        extra = ""
+        if label.startswith("1-day"):
+            extra = f"   (~${v * hr.measured_value:,.2f})"
+        print(f"  {label:<36}{fmt.format(v):>8}{extra}")
+    print(f"\n{'symbol':<10}{'value $':>12}{'weight':>9}{'vol':>8}{'beta':>7}{'risk share':>12}")
+    for _, r in hr.table.iterrows():
+        print(f"{r['symbol']:<10}{r['value $']:>12,.2f}{r['weight']:>9.1%}{r['annual vol']:>8.1%}"
+              f"{r[f'beta to {b}']:>7.2f}{r['risk share']:>12.1%}")
+    if not hr.excluded.empty:
+        print("\nNot in the risk numbers:")
+        for _, r in hr.excluded.iterrows():
+            print(f"  {r['symbol']:<10} ${r['value $']:,.2f}  {r['reason']}")
+    print("\nPast data, not a forecast.")
+    return 0
+
+
 def cmd_dashboard(args) -> int:
     """Local, view-only Streamlit dashboard bound to 127.0.0.1."""
     import subprocess
@@ -267,6 +323,10 @@ def build_parser() -> argparse.ArgumentParser:
                  ("right", str), ("multiplier", float), ("con_id", int)):
         o.add_argument(f"--{k.replace('_', '-')}", dest=k, type=t, default=None)
 
+    r = sub.add_parser("risk", help="volatility, beta and VaR of your holdings file (read-only)")
+    r.add_argument("--benchmark", default="SPY")
+    r.add_argument("--years", type=int, default=3, help="years of daily history to measure over")
+
     sub.add_parser("halt", help="turn the kill switch on")
     sub.add_parser("resume", help="turn the kill switch off")
 
@@ -290,6 +350,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_research(args)
         if args.cmd == "dashboard":
             return cmd_dashboard(args)
+        if args.cmd == "risk":
+            return cmd_risk(args)
         cfg = load_config(Path(args.config))
         if args.broker:
             cfg.broker.type = args.broker

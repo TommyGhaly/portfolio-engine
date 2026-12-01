@@ -51,7 +51,10 @@ pe dashboard                 # opens http://127.0.0.1:8501
 
 A local, **view-only** Streamlit app:
 - **Research tab:** growth-of-$1 and drawdown charts for each optimizer, the stats table, today's weights compared with each holding's share of risk, weights over time, a Monte Carlo range chart with monthly contributions, and rolling signal quality (shown with 5 or more assets).
+- **Holdings risk tab:** volatility, beta, VaR and drawdown of your holdings file, with where the money is vs. where the risk is and a correlation heatmap.
 - **Account tab:** a simulated demo account, or your IBKR account over a **read-only** connection. Shows cash, drift against targets, a preview of the next `pe plan` with its guardrail result, holdings outside your targets, and trade history from the ledger.
+
+It follows your system light/dark setting (switch under ⋮ → Settings), with softer backgrounds than pure white or black.
 
 Privacy and safety: it binds to `127.0.0.1` only, Streamlit's usage statistics are off, the "Deploy" (publish to cloud) button is hidden, and **no button places orders**. Trading stays in the terminal (`pe run` + CONFIRM).
 
@@ -99,6 +102,19 @@ pe --broker manual run                     # same list; type DONE after placing 
 - Typing `DONE` updates `holdings.yaml` with **estimated** fills and writes the run to the ledger. Then correct cash and quantities to what the app shows.
 - Nothing contacts the brokerage. `pe order` is turned off in this mode.
 - The dashboard's Account tab has a **Manual (holdings file)** source.
+
+### Holdings risk
+
+Measures the risk of what you hold today, using the same `holdings.yaml`:
+
+```bash
+pe risk                          # vs SPY over 3 years
+pe risk --benchmark QQQ --years 5
+```
+
+It reports annual volatility, beta and correlation to the benchmark, the share of variance that comes from the market, historical 1-day VaR and CVaR (in % and $), max drawdown, and each holding's share of dollars vs. share of risk. The dashboard's **Holdings risk** tab shows the same numbers with charts and a correlation heatmap.
+
+Today's weights are held fixed over the window. Holdings with no public price history (e.g. private companies) count toward total value but are listed separately instead of being assumed riskless.
 
 ## Privacy
 
