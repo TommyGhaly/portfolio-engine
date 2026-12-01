@@ -1,6 +1,7 @@
 """Dashboard data layer: no Streamlit, no network, no broker."""
 import json
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -112,3 +113,48 @@ def test_holdings_risk_needs_benchmark(prices):
     px, snap = _risk_setup(prices)
     with pytest.raises(ValueError, match="benchmark"):
         V.holdings_risk(snap, px.drop(columns="SPY"))
+
+
+# ------------------------------------------------------------------ diversification
+
+def _div_setup(prices):
+    px, snap = _risk_setup(prices)          # holds AAA, BBB, SPY (+ PRIV, unmeasured)
+    rng = np.random.default_rng(7)
+    # a candidate uncorrelated with everything: should cut volatility the most
+    px["ZERO"] = 100 * np.cumprod(1 + rng.normal(0, 0.003, len(px)))
+    return px, snap
+
+
+def test_diversification_ranks_uncorrelated_fund_first(prices):
+    px, snap = _div_setup(prices)
+    hr = V.holdings_risk(snap, px)
+    dv = V.diversification_view(hr, px, amount=200,
+                                candidates={"ZERO": "uncorrelated", "CCC": "stock", "AAA": "already held"})
+    c = dv.candidates
+    assert c["symbol"].tolist() == ["ZERO", "CCC"]                  # held fund skipped, best first
+    assert c.loc[0, "vol change"] < 0
+    assert abs(c.loc[0, "corr to your mix"]) < 0.2
+    assert dv.current["vol"] == pytest.approx(hr.stats["annual vol"])
+    assert 1 <= dv.current["effective_bets"] <= 3
+
+
+def test_rebalanced_weights_sum_to_one_and_lower_risk(prices):
+    px, snap = _div_setup(prices)
+    dv = V.diversification_view(V.holdings_risk(snap, px), px, amount=100, candidates={})
+    assert dv.candidates.empty
+    assert dv.rebalanced.sum().round(6).eq(1).all()
+    vols = dv.rebalanced.attrs["vol"]
+    assert vols["min_var"] <= vols["current"] + 1e-9
+
+
+def test_effective_bets():
+    assert V.effective_bets(pd.Series([0.25] * 4)) == pytest.approx(4)
+    assert V.effective_bets(pd.Series([1.0, 0, 0])) == pytest.approx(1)
+
+
+def test_research_view_fixed_mix(prices):
+    w = pd.Series({prices.columns[0]: 0.7, prices.columns[1]: 0.3})
+    rv = V.research_view(prices, ["equal"], rebalance="Q", fixed={"your mix": w})
+    assert list(rv.equity.columns) == ["your mix", "equal"]
+    held = rv.weights["your mix"].iloc[-1]
+    assert held[prices.columns[0]] == pytest.approx(0.7) and held.iloc[2:].sum() == 0

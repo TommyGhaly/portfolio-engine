@@ -111,3 +111,10 @@ def test_cli_flag_overrides_broker(tmp_path, monkeypatch):
 def test_yahoo_symbols():
     assert yahoo_symbol(Instrument("BTC", AssetType.CRYPTO)) == "BTC-USD"
     assert yahoo_symbol(Instrument("BRK.B")) == "BRK-B"
+
+
+def test_quotes_drive_prices(monkeypatch):
+    import portfolio_engine.brokers.manual as M
+    monkeypatch.setattr(M, "yfinance_quotes", lambda syms: {s: (10.0, 9.0) for s in syms if s != "NOPE"})
+    got = M.yfinance_prices([Instrument("AAA"), Instrument("NOPE"), Instrument("BTC", AssetType.CRYPTO)])
+    assert got == {"STK:AAA:USD": 10.0, "CRYPTO:BTC:USD": 10.0}

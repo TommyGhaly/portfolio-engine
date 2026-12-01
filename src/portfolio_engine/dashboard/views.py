@@ -37,8 +37,16 @@ class ResearchView:
 
 def research_view(prices: pd.DataFrame, methods: list[str], *, cov_model: str = "ledoit_wolf",
                   max_weight: float = 1.0, lookback: int = 252, rebalance: str = "M",
-                  cost_bps: float = 5.0, alpha_weights: dict[str, float] | None = None) -> ResearchView:
+                  cost_bps: float = 5.0, alpha_weights: dict[str, float] | None = None,
+                  fixed: dict[str, pd.Series] | None = None) -> ResearchView:
+    """`fixed` adds strategies that keep constant weights (e.g. your current mix),
+    rebalanced on the same schedule, so they're comparable with the optimizers."""
     eq, st, wt = {}, {}, {}
+    for name, w in (fixed or {}).items():
+        fw = w.reindex(prices.columns).fillna(0.0)
+        res = run_backtest(prices, lambda window, fw=fw: fw / fw.sum(), name=name,
+                           lookback=lookback, rebalance=rebalance, cost_bps=cost_bps)
+        eq[name], st[name], wt[name] = res.equity, res.stats, res.weights
     for m in methods:
         res = run_backtest(prices, make_strategy(m, cov_model=cov_model, max_weight=max_weight,
                                                  alpha_weights=alpha_weights),
@@ -275,3 +283,98 @@ def fetch_holdings_prices(symbols: list[str], benchmark: str, start: str) -> tup
     if benchmark in missing:
         raise DataError(f"could not download the benchmark {benchmark}")
     return pd.concat(frames, axis=1), missing
+
+
+# ------------------------------------------------------------------ diversification what-ifs
+
+# Broad, liquid building blocks from different asset classes and sectors. These are
+# candidates to *test*, not recommendations; the analysis ranks them on your data.
+DIVERSIFIERS = {
+    "BND": "US investment-grade bonds", "IEF": "7–10y Treasuries", "TLT": "20y+ Treasuries",
+    "TIP": "Inflation-protected Treasuries", "VXUS": "International stocks", "EEM": "Emerging markets",
+    "IWM": "US small caps", "VNQ": "US real estate (REITs)", "GLD": "Gold", "DBC": "Commodities",
+    "XLU": "Utilities sector", "XLP": "Consumer staples sector", "XLV": "Health care sector",
+    "XLE": "Energy sector", "USMV": "US minimum-volatility stocks",
+}
+
+
+def effective_bets(risk_share: pd.Series) -> float:
+    """1 / sum(share²): how many equally risky holdings your risk is really spread over."""
+    rs = risk_share.clip(lower=0)
+    rs = rs / rs.sum() if rs.sum() else rs
+    return float(1 / (rs**2).sum()) if (rs**2).sum() else 0.0
+
+
+def _mix_stats(values: pd.Series, rets: pd.DataFrame, bench: pd.Series) -> dict:
+    w = values / values.sum()
+    r = rets[w.index]
+    cov = COV_MODELS["sample"](r)
+    rc = risk_contributions(w, cov)
+    port = r @ w
+    beta = float(np.cov(port, bench)[0, 1] / bench.var())
+    return {"vol": portfolio_vol(w, cov), "beta": beta,
+            "max_dd": max_drawdown((1 + port).cumprod()),
+            "top_risk": rc.idxmax(), "top_risk_share": float(rc.max()),
+            "effective_bets": effective_bets(rc)}
+
+
+@dataclass
+class DiversifyView:
+    current: dict                   # stats of today's measured holdings
+    candidates: pd.DataFrame        # one row per tested addition, best risk reduction first
+    rebalanced: pd.DataFrame        # same holdings: current vs risk-balanced weights
+    amount: float
+
+
+def diversification_view(hr: HoldingsRisk, prices: pd.DataFrame, amount: float,
+                         candidates: dict[str, str] | None = None, lookback: int = 756) -> DiversifyView:
+    """What happens to risk if `amount` new dollars go into one candidate?
+
+    Each candidate is tested on the same daily-return window as the holdings
+    risk view. Ranked by how much it lowers volatility; also reports beta,
+    drawdown, correlation to your current mix and how concentrated risk stays."""
+    candidates = candidates or DIVERSIFIERS
+    b = hr.benchmark
+    t = hr.table.set_index("symbol")
+    px = prices.loc[prices[b].notna()].ffill().iloc[-(lookback + 1):]
+    rets = px.pct_change().iloc[1:]
+    held = [s for s in t.index if s in rets.columns]
+    base_rets = rets[held + ([b] if b not in held else [])].dropna()
+    bench = base_rets[b]
+    values = t.loc[held, "value $"]
+    current = _mix_stats(values, base_rets, bench)
+    port = base_rets[held] @ (values / values.sum())
+
+    rows = []
+    for sym, label in candidates.items():
+        if sym in t.index or sym not in rets.columns:
+            continue
+        r = rets[held + [sym] + ([b] if b not in held + [sym] else [])].dropna()
+        if len(r) < MIN_HISTORY:
+            continue
+        v = values.copy()
+        v[sym] = amount
+        st = _mix_stats(v, r, r[b])
+        rows.append({
+            "symbol": sym, "what it is": label,
+            "corr to your mix": float(r[sym].corr(port.reindex(r.index))),
+            "vol after": st["vol"], "vol change": st["vol"] - current["vol"],
+            "beta after": st["beta"], "max drawdown after": st["max_dd"],
+            f"{current['top_risk']} risk share after": float(
+                risk_contributions(v / v.sum(), COV_MODELS["sample"](r[v.index]))[current["top_risk"]]),
+            "effective bets after": st["effective_bets"],
+        })
+    cand = pd.DataFrame(rows)
+    if not cand.empty:
+        cand = cand.sort_values("vol change").reset_index(drop=True)
+
+    # Same holdings, different weights: what a risk-balanced version of your own mix looks like.
+    from ..research.optimize import OPTIMIZERS
+    cov = COV_MODELS["sample"](base_rets[held])
+    w_now = values / values.sum()
+    reb = {"current": w_now}
+    for m in ("risk_parity", "min_var"):
+        reb[m] = OPTIMIZERS[m](cov)
+    rebalanced = pd.DataFrame(reb).reindex(held)
+    rebalanced.attrs["vol"] = {k: portfolio_vol(w.reindex(held).fillna(0), cov) for k, w in reb.items()}
+    return DiversifyView(current, cand, rebalanced, amount)

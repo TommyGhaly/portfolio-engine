@@ -37,7 +37,9 @@ else:
     BAND = ("rgba(42,120,214,0.12)", "rgba(42,120,214,0.28)")
     # Diverging blue <-> red, gray midpoint, equal steps per arm (correlation: red = move together)
     DIVERGING = [[0.0, "#184f95"], [0.25, "#6da7ec"], [0.5, "#f0efec"], [0.75, "#f09a99"], [1.0, "#e34948"]]
+YOUR_MIX = "your mix"
 METHOD_COLOR = {m: SERIES[i] for i, m in enumerate(OPTIMIZERS)}      # fixed by entity, never by rank
+METHOD_COLOR[YOUR_MIX] = SERIES[7]
 FONT = "Source Sans, -apple-system, sans-serif"   # match Streamlit's text
 
 
@@ -64,7 +66,7 @@ def style(fig: go.Figure, *, height: int = 380, pct_y: bool = False, money_y: bo
 def chart(fig: go.Figure, where=st) -> None:
     """Every chart sits in its own bordered card."""
     with where.container(border=True):
-        st.plotly_chart(fig, use_container_width=True, theme="streamlit",
+        st.plotly_chart(fig, width="stretch", theme="streamlit",
                         config={"displayModeBar": False})     # no floating toolbar over the plot
 
 
@@ -78,6 +80,48 @@ def money(x: float) -> str:
 
 # ---------------------------------------------------------------- cached loaders
 
+HOLDINGS_FILE = "holdings.yaml"
+
+
+@st.cache_data(ttl=10, show_spinner=False)
+def cached_quotes(symbols: tuple[str, ...]):
+    """Latest price + previous close. Short TTL so each live refresh gets fresh data."""
+    from portfolio_engine.brokers.manual import yfinance_quotes
+    return yfinance_quotes(list(symbols)), pd.Timestamp.now()
+
+
+def _quote_prices(instruments):
+    from portfolio_engine.brokers.manual import yahoo_symbol
+    q, _ = cached_quotes(tuple(sorted({yahoo_symbol(i) for i in instruments})))
+    return {i.key: q[yahoo_symbol(i)][0] for i in instruments if yahoo_symbol(i) in q}
+
+
+def read_holdings(path: str = HOLDINGS_FILE, instruments=()):
+    """Holdings file priced with live (delayed) quotes. Returns (snapshot, day change $, as-of)."""
+    from portfolio_engine.brokers.manual import ManualBroker, yahoo_symbol
+    b = ManualBroker(path, price_fn=_quote_prices)
+    b.connect(readonly=True)
+    try:
+        snap = b.snapshot(list(instruments))
+    finally:
+        b.disconnect()
+    q, asof = cached_quotes(tuple(sorted({yahoo_symbol(p.instrument) for p in snap.positions.values()})))
+    change = sum(p.quantity * p.instrument.multiplier * (q[s][0] - q[s][1])
+                 for p in snap.positions.values()
+                 if (s := yahoo_symbol(p.instrument)) in q and p.instrument.symbol not in b._overrides)
+    return snap, change, asof
+
+
+def live_every():
+    """Refresh interval in seconds when live prices are on, else None."""
+    return st.session_state.get("live_every", 30) if st.session_state.get("live_on", True) else None
+
+
+def asof_caption(asof) -> None:
+    on = live_every()
+    st.caption(f"Prices as of {asof:%H:%M:%S}" + (f", refreshing every {on}s" if on else "") +
+               ". Yahoo Finance quotes can be delayed about 15 minutes.")
+
 @st.cache_data(show_spinner="Downloading prices…", ttl=3600)
 def load_prices(tickers: tuple[str, ...], start: str, synthetic: int) -> pd.DataFrame:
     if synthetic:
@@ -86,9 +130,21 @@ def load_prices(tickers: tuple[str, ...], start: str, synthetic: int) -> pd.Data
 
 
 @st.cache_data(show_spinner="Running backtests…")
-def cached_research(prices, methods, cov, max_w, lookback, rebalance, cost, alpha):
+def cached_research(prices, methods, cov, max_w, lookback, rebalance, cost, alpha, fixed=()):
+    fixed_w = {name: pd.Series(dict(items)) for name, items in fixed}
     return V.research_view(prices, list(methods), cov_model=cov, max_weight=max_w, lookback=lookback,
-                           rebalance=rebalance, cost_bps=cost, alpha_weights=dict(alpha))
+                           rebalance=rebalance, cost_bps=cost, alpha_weights=dict(alpha), fixed=fixed_w)
+
+
+@st.cache_data(show_spinner="Downloading your holdings' history…", ttl=3600)
+def holdings_research_prices(symbols: tuple[str, ...], extra: tuple[str, ...], start: str):
+    """Prices for the research tab: your holdings (minus ones too new to backtest) + extras."""
+    px, missing = V.fetch_holdings_prices(list(symbols) + list(extra), "SPY", start)
+    first = px.apply(lambda c: c.first_valid_index())
+    cutoff = px.index[0] + pd.Timedelta(days=365 * 2)          # need ~2 years to backtest meaningfully
+    too_new = [s for s in first.index if first[s] is None or first[s] > cutoff]
+    keep = [s for s in dict.fromkeys(list(symbols) + list(extra)) if s in px.columns and s not in too_new]
+    return px[keep].dropna(), sorted(set(too_new + missing) - {"SPY"} | (set(missing) & set(extra)))
 
 
 @st.cache_data(show_spinner="Scoring signals…")
@@ -108,8 +164,17 @@ def cached_sim(prices, weights_items, years, initial, monthly, paths, engine):
 def research_tab() -> None:
     with st.container(border=True):
         c1, c2, c3, c4, c5 = st.columns([3, 1.2, 1.2, 1, 1])
-        src = c1.radio("Data", ["Tickers", "Synthetic demo"], horizontal=True, label_visibility="collapsed")
-        if src == "Tickers":
+        has_holdings = Path(HOLDINGS_FILE).exists()
+        sources = (["My holdings"] if has_holdings else []) + ["Tickers", "Synthetic demo"]
+        src = c1.radio("Data", sources, horizontal=True, label_visibility="collapsed")
+        mine = src == "My holdings"
+        if mine:
+            extra = tuple(t.strip().upper() for t in c1.text_input(
+                "Also test (optional, space-separated)", "",
+                help="Add tickers to the backtest alongside your holdings, e.g. BND GLD.").split() if t.strip())
+            synthetic = 0
+            tickers = ()
+        elif src == "Tickers":
             tickers = tuple(t.strip().upper() for t in
                             c1.text_input("Tickers (space-separated)", "SPY TLT GLD").split() if t.strip())
             synthetic = 0
@@ -117,6 +182,7 @@ def research_tab() -> None:
             synthetic = c1.slider("Synthetic assets", 3, 15, 8)
             tickers = ()
         start = str(c2.date_input("Start", pd.Timestamp("2012-01-01")))
+        fixed = ()
         cov = c3.selectbox("Risk model", list(COV_MODELS), index=list(COV_MODELS).index("ledoit_wolf"))
         rebalance = c4.selectbox("Rebalance", ["M", "Q", "W"], format_func=
                                  {"M": "Monthly", "Q": "Quarterly", "W": "Weekly"}.get)
@@ -125,20 +191,45 @@ def research_tab() -> None:
         methods = c6.multiselect("Optimizers", list(OPTIMIZERS), default=list(OPTIMIZERS))
         max_w = c7.slider("Max weight per asset", 0.1, 1.0, 1.0, 0.05)
 
-    if not methods or (src == "Tickers" and len(tickers) < 2):
+    if not methods:
+        st.info("Pick at least one optimizer.")
+        return
+    snap = None
+    if mine:
+        try:
+            snap, _, _ = read_holdings()
+            prices, skipped = holdings_research_prices(tuple(V.holdings_symbols(snap)), extra, start)
+        except (ConfigError, DataError, ImportError) as e:
+            st.error(str(e))
+            return
+        values = {V._price_symbol(p.instrument): p.value for p in snap.positions.values()}
+        mix = {s: v for s, v in values.items() if s in prices.columns and v > 0}
+        fixed = ((YOUR_MIX, tuple(mix.items())),)
+        note = (f"Backtesting your holdings ({', '.join(mix)}) from {prices.index[0]:%b %Y}, the first date "
+                f"they all traded. **{YOUR_MIX}** keeps today's dollar weights fixed.")
+        if skipped:
+            note += f" Left out (not enough history): {', '.join(skipped)}."
+        st.caption(note + " Backtesting the mix you hold today has hindsight built in: you picked "
+                   "these partly because of how they did.")
+    elif not methods or (src == "Tickers" and len(tickers) < 2):
         st.info("Pick at least two tickers and one optimizer.")
         return
-    try:
-        prices = load_prices(tickers, start, synthetic)
-    except (DataError, ImportError) as e:
-        st.error(str(e))
+    else:
+        try:
+            prices = load_prices(tickers, start, synthetic)
+        except (DataError, ImportError) as e:
+            st.error(str(e))
+            return
+    if prices.shape[1] < 2:
+        st.info("Need at least two assets with enough history.")
         return
     if len(prices) < 300:
         st.warning("Need at least ~300 trading days of history for a 1-year lookback.")
         return
 
     alpha = (("momentum", 1.0),)
-    rv = cached_research(prices, tuple(methods), cov, max_w, 252, rebalance, cost, alpha)
+    rv = cached_research(prices, tuple(methods), cov, max_w, 252, rebalance, cost, alpha, fixed)
+    lines = [YOUR_MIX] * bool(fixed) + methods
 
     # --- headline tiles
     best = rv.stats["Sharpe"].idxmax()
@@ -152,17 +243,17 @@ def research_tab() -> None:
     # --- growth + drawdown
     left, right = st.columns(2)
     fig = go.Figure()
-    for m in methods:
+    for m in lines:
         fig.add_scatter(x=rv.equity.index, y=rv.equity[m], name=m, mode="lines",
-                        line=dict(width=2, color=METHOD_COLOR[m]),
+                        line=dict(width=3 if m == YOUR_MIX else 2, color=METHOD_COLOR[m]),
                         hovertemplate=f"{m}: %{{y:$.2f}}<extra></extra>")
-    fig.update_layout(title="Growth of $1", hovermode="x unified")
-    chart(style(fig, money_y=False).update_yaxes(tickprefix="$"), left)
+    fig.update_layout(title="Growth of $1 (log scale: equal % moves look equal)", hovermode="x unified")
+    chart(style(fig, money_y=False).update_yaxes(type="log", tickprefix="$"), left)
 
     fig = go.Figure()
-    for m in methods:
+    for m in lines:
         fig.add_scatter(x=rv.drawdown.index, y=rv.drawdown[m], name=m, mode="lines",
-                        line=dict(width=2, color=METHOD_COLOR[m]),
+                        line=dict(width=3 if m == YOUR_MIX else 2, color=METHOD_COLOR[m]),
                         hovertemplate=f"{m}: %{{y:.1%}}<extra></extra>")
     fig.update_layout(title="Drawdown from peak", hovermode="x unified")
     chart(style(fig, pct_y=True), right)
@@ -172,8 +263,11 @@ def research_tab() -> None:
     pct = ["CAGR", "Vol", "MaxDD", "VaR95", "CVaR95"]
     st.dataframe(rv.stats.style.format({c: "{:.1%}" for c in pct} |
                                        {c: "{:.2f}" for c in rv.stats.columns if c not in pct}),
-                 use_container_width=True)
+                 width="stretch")
     st.caption("Past performance in a backtest does not predict future returns.")
+
+    if mine:
+        diversify_section(snap)
 
     # --- allocation for one method
     st.markdown("##### Allocation")
@@ -257,8 +351,96 @@ def research_tab() -> None:
                           hovermode="x unified")
         chart(style(fig, height=320))
         st.dataframe(summary.style.format({"mean_ic": "{:.3f}", "ic_ir": "{:.2f}", "hit_rate": "{:.0%}",
-                                           "n": "{:.0f}"}), use_container_width=True)
+                                           "n": "{:.0f}"}), width="stretch")
         st.caption("IC above zero means the signal ranked assets in the right order. With few assets it is noisy.")
+
+
+@st.cache_data(show_spinner="Testing diversifiers…", ttl=3600)
+def cached_diversify(holdings_items, cash, amount, start):
+    from portfolio_engine.models import Instrument, Position, Snapshot
+    pos = {}
+    for sym, qty, price in holdings_items:
+        inst = Instrument(sym)
+        pos[inst.key] = Position(inst, qty, price)
+    snap = Snapshot(cash=cash, positions=pos)
+    prices, _ = V.fetch_holdings_prices([s for s, *_ in holdings_items] + list(V.DIVERSIFIERS), "SPY", start)
+    hr = V.holdings_risk(snap, prices)
+    return hr, V.diversification_view(hr, prices, amount)
+
+
+def diversify_section(snap) -> None:
+    st.markdown("##### Diversify your holdings")
+    st.caption("Tests what adding one fund would have done to your risk over the last 3 years. "
+               "It's analysis of past data, not a recommendation, and I'm not a licensed advisor.")
+    amount = st.number_input("Dollars to add (defaults to your cash on file)", 0.0, 1e7,
+                             float(round(snap.cash, 2)) or 500.0, 50.0)
+    if amount <= 0:
+        return
+    items = tuple(sorted((V._price_symbol(p.instrument), p.quantity, p.price)
+                         for p in snap.positions.values() if p.instrument.asset_type.value == "STK"))
+    start = f"{pd.Timestamp.today().year - 4}-01-01"
+    try:
+        hr, dv = cached_diversify(items, snap.cash, amount, start)
+    except (DataError, ValueError) as e:
+        st.error(str(e))
+        return
+    cur, t = dv.current, hr.table.set_index("symbol")
+    top = cur["top_risk"]
+    with st.container(border=True):
+        st.markdown(
+            f"- **{top}** is **{t.loc[top, 'weight']:.0%} of your dollars but {cur['top_risk_share']:.0%} of "
+            f"your risk.**\n"
+            f"- Your risk is spread over the equivalent of **{cur['effective_bets']:.1f}** equally risky "
+            f"holdings (out of {len(t)}).\n"
+            f"- Beta **{cur['beta']:.2f}**: these holdings have amplified S&P 500 moves"
+            f"{'' if cur['beta'] > 1 else ' less than one-for-one'}.\n"
+            + (f"- Funds that barely moved with your mix (correlation under 0.2) cut volatility the "
+               f"most: {', '.join(dv.candidates.query('`corr to your mix` < 0.2')['symbol'].head(4))}."
+               if not dv.candidates.empty else ""))
+
+    c = dv.candidates
+    if c.empty:
+        st.info("No candidate had enough history to test.")
+        return
+    left, right = st.columns([3, 2])
+    c_plot = c.iloc[::-1]                                     # best at the top of a horizontal bar chart
+    fig = go.Figure()
+    fig.add_bar(y=c_plot["symbol"] + " · " + c_plot["what it is"], x=-c_plot["vol change"],
+                orientation="h", marker_color=SERIES[0], name="Volatility reduction",
+                text=[f"{-v:.1%}".replace("%", " pts") for v in c_plot["vol change"]], textposition="outside",
+                cliponaxis=False,
+                customdata=c_plot[["vol after", "beta after", "corr to your mix"]].values,
+                hovertemplate="%{y}<br>volatility %{customdata[0]:.1%} after (now " + f"{cur['vol']:.1%}" +
+                              ")<br>beta %{customdata[1]:.2f} · corr to your mix %{customdata[2]:.2f}"
+                              "<extra></extra>")
+    fig.update_layout(title=f"Adding {money(amount)} to one fund: how much annual volatility drops "
+                            f"(now {cur['vol']:.1%})", showlegend=False, bargap=0.3)
+    style(fig, height=max(360, 26 * len(c_plot) + 80))
+    fig.update_xaxes(showgrid=False, showticklabels=False,
+                     range=[0, max(1e-4, float(-c_plot["vol change"].min())) * 1.18])
+    fig.update_yaxes(showgrid=False, tickformat=None, nticks=len(c_plot) + 1, type="category")
+    chart(fig, left)
+
+    reb = dv.rebalanced
+    vols = reb.attrs["vol"]
+    names = {"current": f"Current ({vols['current']:.1%} vol)",
+             "risk_parity": f"Risk parity ({vols['risk_parity']:.1%})",
+             "min_var": f"Minimum variance ({vols['min_var']:.1%})"}
+    fig = go.Figure()
+    for i, col in enumerate(reb.columns):
+        fig.add_bar(x=reb.index, y=reb[col], name=names[col], marker_color=SERIES[i],
+                    hovertemplate=f"%{{x}}: %{{y:.1%}} ({names[col]})<extra></extra>")
+    fig.update_layout(title="Or reweight what you already own", barmode="group", bargap=0.3,
+                      bargroupgap=0.08)
+    chart(style(fig, pct_y=True, height=max(360, 26 * len(c_plot) + 80)), right)
+    right.caption("Risk parity gives each holding an equal share of risk. Getting there means selling "
+                  "some winners, which can trigger taxes. Adding new money to the underweights "
+                  "moves you toward it without selling.")
+
+    fmt = {"corr to your mix": "{:.2f}", "vol after": "{:.1%}", "vol change": "{:+.1%}",
+           "beta after": "{:.2f}", "max drawdown after": "{:.1%}",
+           f"{top} risk share after": "{:.0%}", "effective bets after": "{:.1f}"}
+    st.dataframe(c.style.format(fmt), hide_index=True, width="stretch")
 
 
 # ---------------------------------------------------------------- account tab
@@ -287,13 +469,8 @@ def demo_snapshot(cfg):
 
 
 def manual_snapshot(cfg):
-    from portfolio_engine.brokers.manual import ManualBroker
-    b = ManualBroker(cfg.broker.holdings_file)
-    b.connect(readonly=True)
-    try:
-        return b.snapshot([t.instrument for t in cfg.targets])
-    finally:
-        b.disconnect()
+    snap, _, asof = read_holdings(cfg.broker.holdings_file, [t.instrument for t in cfg.targets])
+    return snap, asof
 
 
 def live_snapshot(cfg):
@@ -309,9 +486,15 @@ def live_snapshot(cfg):
 
 
 def account_tab() -> None:
-    c1, c2 = st.columns([2, 3])
-    mode = c1.radio("Source", ["Demo (simulated account)", "Manual (holdings file)",
+    mode = st.radio("Source", ["Manual (holdings file)", "Demo (simulated account)",
                                "Live IBKR (read-only)"], horizontal=True)
+    # Only the holdings-file view auto-refreshes; the IBKR view connects on a button press.
+    every = live_every() if mode.startswith("Manual") else None
+    st.fragment(run_every=every)(_account_body)(mode)
+
+
+def _account_body(mode: str) -> None:
+    c2 = st.container()
     manual = mode.startswith("Manual")
     if mode.startswith("Demo"):
         cfg = parse_config(DEMO_CFG)
@@ -320,15 +503,17 @@ def account_tab() -> None:
     elif manual:
         try:
             cfg = load_config(Path("config.yaml"))
-            snap = manual_snapshot(cfg)
+            snap, asof = manual_snapshot(cfg)
         except ConfigError as e:
             st.error(str(e))
             return
         except Exception as e:     # price download failed, etc.
             st.error(f"Could not price the holdings file: {e}")
             return
-        c2.info(f"From `{cfg.broker.holdings_file}` on this computer, priced at the latest close. "
-                "For brokerages with no API, such as Robinhood.")
+        c2.info(f"From `{cfg.broker.holdings_file}` on this computer. For brokerages with no API, "
+                "such as Robinhood.")
+        with c2:
+            asof_caption(asof)
     else:
         try:
             cfg = load_config(Path("config.yaml"))
@@ -371,7 +556,7 @@ def account_tab() -> None:
     right.markdown("##### Drift")
     right.dataframe(d.style.format({"target %": "{:.1f}%", "current %": "{:.1f}%", "value $": "${:,.2f}",
                                     "target $": "${:,.2f}", "gap $": "${:,.2f}"}),
-                    hide_index=True, use_container_width=True)
+                    hide_index=True, width="stretch")
 
     st.markdown("##### Next `pe plan` (preview only)")
     if av.next_orders.empty:
@@ -379,7 +564,7 @@ def account_tab() -> None:
     else:
         st.dataframe(av.next_orders.style.format({"quantity": "{:.4f}", "est price": "${:,.2f}",
                                                   "est $": "${:,.2f}"}),
-                     hide_index=True, use_container_width=True)
+                     hide_index=True, width="stretch")
         if av.guardrail_msg:
             st.warning("⚠ " + av.guardrail_msg)
         else:
@@ -393,16 +578,16 @@ def account_tab() -> None:
     if not av.untargeted.empty:
         st.markdown("##### Held but not in your targets (left untouched)")
         st.dataframe(av.untargeted.style.format({"value $": "${:,.2f}"}), hide_index=True,
-                     use_container_width=True)
+                     width="stretch")
 
     st.markdown("##### Trade history (logs/ledger.jsonl)")
     runs, fills = V.ledger_view()
     if runs.empty:
         st.write("No runs recorded yet.")
     else:
-        st.dataframe(runs.iloc[::-1], hide_index=True, use_container_width=True)
+        st.dataframe(runs.iloc[::-1], hide_index=True, width="stretch")
         if not fills.empty:
-            st.dataframe(fills.iloc[::-1], hide_index=True, use_container_width=True)
+            st.dataframe(fills.iloc[::-1], hide_index=True, width="stretch")
 
 
 # ---------------------------------------------------------------- layout
@@ -414,24 +599,22 @@ def cached_holdings_prices(symbols: tuple[str, ...], benchmark: str, start: str)
 
 def risk_tab() -> None:
     c1, c2, c3 = st.columns([2, 1, 1])
-    hf = c1.text_input("Holdings file", "holdings.yaml",
+    hf = c1.text_input("Holdings file", HOLDINGS_FILE,
                        help="Same file as manual mode. Enter cash and quantities from your app.")
     bench = c2.text_input("Benchmark", "SPY").strip().upper() or "SPY"
     years = c3.selectbox("Measure over", [1, 2, 3, 5], index=2, format_func=lambda y: f"{y} years")
+    st.fragment(run_every=live_every())(_risk_body)(hf, bench, years)
 
-    from portfolio_engine.brokers.manual import ManualBroker
-    b = ManualBroker(hf)
+
+def _risk_body(hf: str, bench: str, years: int) -> None:
     try:
-        b.connect(readonly=True)
-        snap = b.snapshot([])
+        snap, change, asof = read_holdings(hf)
     except ConfigError as e:
         st.info(str(e))
         return
     except Exception as e:
         st.error(f"Could not price the holdings file: {e}")
         return
-    finally:
-        b.disconnect()
 
     start = f"{pd.Timestamp.today().year - years - 1}-01-01"
     try:
@@ -443,9 +626,13 @@ def risk_tab() -> None:
     s = hr.stats
     st.caption(f"Today's holdings with today's weights held fixed, measured on daily returns from "
                f"{s['start']:%b %Y} to {s['end']:%b %Y}. Past behaviour, not a forecast.")
+    asof_caption(asof)
 
-    t1, t2, t3, t4, t5 = st.columns(5)
-    tile(t1, "Total value", money(hr.total_value))
+    t0, t1, t2, t3, t4, t5 = st.columns(6)
+    tile(t0, "Total value", money(hr.total_value))
+    prev = hr.total_value - change
+    tile(t1, "Today", f"{'+' if change >= 0 else '−'}{money(abs(change))}",
+         delta=f"{change / prev:+.2%}" if prev else None)
     tile(t2, "Annual volatility", f"{s['annual vol']:.1%}", help=f"{bench}: {s['benchmark vol']:.1%}")
     tile(t3, f"Beta to {bench}", f"{s['beta']:.2f}",
               help=f"If {bench} moves 1%, these holdings have tended to move about {s['beta']:.2f}%.")
@@ -493,7 +680,7 @@ def risk_tab() -> None:
     right.dataframe(t.style.format({"value $": "${:,.2f}", "weight": "{:.1%}", "annual vol": "{:.1%}",
                                     f"beta to {bench}": "{:.2f}", f"corr to {bench}": "{:.2f}",
                                     "risk share": "{:.1%}"}),
-                    hide_index=True, use_container_width=True)
+                    hide_index=True, width="stretch")
     right.caption(f"{s['systematic share']:.0%} of the variance comes from moving with {bench}; the rest "
                   f"is specific to these companies. Including {money(hr.cash)} cash: volatility "
                   f"{s['vol with cash']:.1%}, beta {s['beta with cash']:.2f}.")
@@ -501,8 +688,8 @@ def risk_tab() -> None:
     if not hr.excluded.empty:
         st.markdown("##### Not in the risk numbers")
         st.dataframe(hr.excluded.style.format({"value $": "${:,.2f}"}), hide_index=True,
-                     use_container_width=True)
-        st.caption("These count toward total value but have no public price history to measure. "
+                     width="stretch")
+        st.caption("These count toward total value but have too little price history to measure (about 6 months is needed). "
                    "The risk figures above cover only the measured holdings.")
 
     with st.expander("What these mean"):
@@ -517,7 +704,13 @@ def risk_tab() -> None:
             f"- **Correlation:** red cells move together (little diversification); blue cells offset.")
 
 
-st.title("Portfolio Engine")
+h1, h2, h3 = st.columns([5, 1, 1], vertical_alignment="bottom")
+h1.title("Portfolio Engine")
+h2.toggle("Live prices", value=True, key="live_on",
+          help="Re-prices your holdings file on a timer (Holdings risk and Account tabs).")
+h3.selectbox("Refresh every", [15, 30, 60, 300], index=1, key="live_every",
+             format_func=lambda s: f"{s}s" if s < 60 else f"{s // 60} min",
+             disabled=not st.session_state.get("live_on", True))
 st.caption("Local and view-only. Runs on 127.0.0.1; there is no button that places orders.")
 tab_r, tab_k, tab_a = st.tabs(["Research", "Holdings risk", "Account"])
 with tab_r:

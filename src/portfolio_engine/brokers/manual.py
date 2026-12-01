@@ -35,24 +35,40 @@ def yahoo_symbol(inst: Instrument) -> str:
     return inst.symbol.replace(".", "-")          # BRK.B -> BRK-B
 
 
-def yfinance_prices(instruments: list[Instrument]) -> dict[str, float]:
-    """Latest daily close per instrument key. Missing symbols are simply absent."""
-    if not instruments:
+def yfinance_quotes(symbols: list[str]) -> dict[str, tuple[float, float]]:
+    """{yahoo symbol: (latest price, previous close)}. During market hours Yahoo's
+    daily bar for today is the current (delayed ~15 min) price. Missing symbols are absent."""
+    if not symbols:
         return {}
     try:
         import yfinance as yf
     except ImportError as e:
         raise ConfigError("Manual mode needs prices: pip install -e '.[data]', "
                           "or put a `prices:` section in your holdings file.") from e
-    by_sym = {yahoo_symbol(i): i.key for i in instruments}
-    raw = yf.download(list(by_sym), period="7d", progress=False, threads=False, auto_adjust=False)
+    import logging
+    logging.getLogger("yfinance").setLevel(logging.CRITICAL)
+    syms = list(dict.fromkeys(symbols))
+    raw = yf.download(syms, period="7d", progress=False, threads=False, auto_adjust=False)
     if raw is None or raw.empty:
         return {}
     close = raw["Close"]
     if not hasattr(close, "columns"):                 # single ticker -> Series
-        close = close.to_frame(next(iter(by_sym)))
-    last = close.ffill().iloc[-1]
-    return {by_sym[s]: float(v) for s, v in last.items() if s in by_sym and v == v and v > 0}
+        close = close.to_frame(syms[0])
+    out = {}
+    for s in syms:
+        if s not in close.columns:
+            continue
+        col = close[s].dropna()
+        col = col[col > 0]
+        if len(col):
+            out[s] = (float(col.iloc[-1]), float(col.iloc[-2]) if len(col) > 1 else float(col.iloc[-1]))
+    return out
+
+
+def yfinance_prices(instruments: list[Instrument]) -> dict[str, float]:
+    """Latest price per instrument key."""
+    q = yfinance_quotes([yahoo_symbol(i) for i in instruments])
+    return {i.key: q[yahoo_symbol(i)][0] for i in instruments if yahoo_symbol(i) in q}
 
 
 class ManualBroker:

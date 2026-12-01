@@ -51,6 +51,8 @@ pe dashboard                 # opens http://127.0.0.1:8501
 
 A local, **view-only** Streamlit app:
 - **Research tab:** growth-of-$1 and drawdown charts for each optimizer, the stats table, today's weights compared with each holding's share of risk, weights over time, a Monte Carlo range chart with monthly contributions, and rolling signal quality (shown with 5 or more assets).
+- **Live prices:** with the header toggle on, the Holdings risk and Account tabs re-price `holdings.yaml` every 15 s to 5 min and show today's gain or loss. Quotes come from Yahoo Finance and can be about 15 minutes delayed.
+- **Research tab → My holdings:** backtests your current dollar weights ("your mix") against every optimizer on the same holdings. It then tests what adding new money to one diversifier (bonds, gold, international stocks, sectors and more) would have done to volatility, beta, drawdown and concentration. It also shows a risk-balanced reweighting of what you already own. This is analysis of past data, not a recommendation.
 - **Holdings risk tab:** volatility, beta, VaR and drawdown of your holdings file, with where the money is vs. where the risk is and a correlation heatmap.
 - **Account tab:** a simulated demo account, or your IBKR account over a **read-only** connection. Shows cash, drift against targets, a preview of the next `pe plan` with its guardrail result, holdings outside your targets, and trade history from the ledger.
 
