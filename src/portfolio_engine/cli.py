@@ -1,6 +1,7 @@
 """`pe` command line.
 
-Live account:   status | plan | run | order | halt | resume
+Account:        status | plan | run | order | halt | resume
+                (IBKR over its API, or `--broker manual` for apps with no API, e.g. Robinhood)
 Research:       backtest | simulate | optimize
 """
 from __future__ import annotations
@@ -17,11 +18,21 @@ from .ledger import Ledger, plan_fingerprint
 from .models import Order, Side
 
 LIVE_BANNER = "*** LIVE ACCOUNT: orders use real money ***"
+MANUAL_BANNER = ("*** MANUAL MODE: nothing is sent anywhere. Place these orders yourself in your "
+                 "brokerage app, then come back. ***")
+OK_STATUSES = ("Filled", "Submitted", "PreSubmitted", "Recorded")
+
+
+def is_manual(broker) -> bool:
+    return getattr(broker, "manual", False)
 
 
 def make_broker(cfg: Config):
-    from .brokers.ibkr import IBKRBroker
     b = cfg.broker
+    if b.type == "manual":
+        from .brokers.manual import ManualBroker
+        return ManualBroker(b.holdings_file)
+    from .brokers.ibkr import IBKRBroker
     return IBKRBroker(b.host, b.port, b.client_id, b.account)
 
 
@@ -62,13 +73,28 @@ def _build_plan(cfg: Config, broker, max_invest: float | None) -> list[Order]:
                        max_invest=max_invest)
 
 
-def _print_plan(orders: list[Order], cfg: Config) -> None:
+def manual_line(o: Order, fractional: bool) -> str:
+    """One order phrased the way you'd enter it in a brokerage app."""
+    side = o.side.value.title()
+    sym = o.instrument.symbol
+    if fractional:
+        return f"{side} ${o.est_value:,.2f} of {sym}   (~{o.quantity:g} at ~${o.est_price:,.2f})"
+    unit = "share" if o.quantity == 1 else "shares"
+    return f"{side} {o.quantity:g} {unit} of {sym}   (~${o.est_value:,.2f} at ~${o.est_price:,.2f})"
+
+
+def _print_plan(orders: list[Order], cfg: Config, manual: bool = False) -> None:
     if not orders:
         print("Nothing to do: no idle cash or no holding below target.")
         return
-    print(f"Proposed orders ({cfg.mode}):")
-    for o in orders:
-        print("  " + o.describe())
+    if manual:
+        print(f"Place these in your brokerage app ({cfg.mode}; prices are the latest close):")
+        for i, o in enumerate(orders, 1):
+            print(f"  [{i}] {manual_line(o, cfg.fractional)}")
+    else:
+        print(f"Proposed orders ({cfg.mode}):")
+        for o in orders:
+            print("  " + o.describe())
     print(f"  total ~${sum(o.est_value for o in orders):,.2f}")
 
 
@@ -79,7 +105,7 @@ def cmd_plan(cfg: Config, broker, args) -> int:
         orders = _build_plan(cfg, broker, args.max_invest)
     finally:
         broker.disconnect()
-    _print_plan(orders, cfg)
+    _print_plan(orders, cfg, is_manual(broker))
     if orders:
         try:
             check_orders(orders, cfg.guardrails)
@@ -99,7 +125,7 @@ def _submit_all(orders: list[Order], cfg: Config, broker, ledger: Ledger, fp: st
         ledger.log_result(fp, r)
         print(f"  {r.status:<12} {o.side.value} {o.quantity:g} {o.instrument.symbol}  "
               f"filled {r.filled:g} @ {r.avg_price:,.2f}  {r.message}")
-        if r.status not in ("Filled", "Submitted", "PreSubmitted"):
+        if r.status not in OK_STATUSES:
             failures += 1
     return 1 if failures else 0
 
@@ -113,7 +139,8 @@ def cmd_run(cfg: Config, broker, args, input_fn=input) -> int:
         orders = _build_plan(cfg, broker, args.max_invest)
     finally:
         broker.disconnect()
-    _print_plan(orders, cfg)
+    manual = is_manual(broker)
+    _print_plan(orders, cfg, manual)
     if not orders:
         return 0
     check_orders(orders, cfg.guardrails)
@@ -121,22 +148,35 @@ def cmd_run(cfg: Config, broker, args, input_fn=input) -> int:
     if ledger.already_submitted(fp) and not args.force:
         raise GuardrailError(f"These exact orders were already submitted today (plan {fp}). "
                              "Use --force only if you're sure.")
-    print(f"\n{LIVE_BANNER}")
-    if not _confirm("Submit these orders?", input_fn=input_fn):
-        print("Aborted. Nothing sent.")
+    if manual:
+        print(f"\n{MANUAL_BANNER}")
+        ok = _confirm(f"When every order is placed, the holdings file will be updated with "
+                      f"estimated fills.", token="DONE", input_fn=input_fn)
+    else:
+        print(f"\n{LIVE_BANNER}")
+        ok = _confirm("Submit these orders?", input_fn=input_fn)
+    if not ok:
+        print("Aborted. Nothing sent." if not manual else "Aborted. Holdings file unchanged.")
         ledger.log_event("run_aborted", fingerprint=fp)
         return 1
     check_halt()   # re-check: kill switch may have been flipped while you were reading
     broker.connect(readonly=False)
     try:
-        return _submit_all(orders, cfg, broker, ledger, fp)
+        rc = _submit_all(orders, cfg, broker, ledger, fp)
     finally:
         broker.disconnect()
+    if manual:
+        print(f"\nUpdated {cfg.broker.holdings_file}. Fill prices were estimates: open the file and "
+              "set cash and quantities to what your app shows.")
+    return rc
 
 
 def cmd_order(cfg: Config, broker, args, input_fn=input) -> int:
     """One explicit trade of any security type (options, futures, forex included)."""
     check_halt()
+    if is_manual(broker):
+        raise GuardrailError("`pe order` isn't available in manual mode. Place the trade in your app "
+                             "and edit the holdings file.")
     spec = {"symbol": args.symbol, "type": args.type}
     for k in ("exchange", "currency", "expiry", "strike", "right", "multiplier", "con_id"):
         v = getattr(args, k)
@@ -206,6 +246,9 @@ def cmd_dashboard(args) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="pe", description="Portfolio engine")
     p.add_argument("--config", default="config.yaml")
+    p.add_argument("--broker", choices=["ibkr", "manual"], default=None,
+                   help="override broker.type from the config")
+    p.add_argument("--holdings", default=None, help="manual mode: holdings file (default holdings.yaml)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("status", help="holdings vs targets (read-only)")
@@ -248,6 +291,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "dashboard":
             return cmd_dashboard(args)
         cfg = load_config(Path(args.config))
+        if args.broker:
+            cfg.broker.type = args.broker
+        if args.holdings:
+            cfg.broker.holdings_file = args.holdings
         broker = make_broker(cfg)
         return {"status": cmd_status, "plan": cmd_plan, "run": cmd_run,
                 "order": cmd_order}[args.cmd](cfg, broker, args)

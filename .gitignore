@@ -3,6 +3,8 @@ config.yaml
 config.*.yaml
 !config.example.yaml
 targets*.yaml
+holdings*.yaml
+!holdings.example.yaml
 logs/
 *.jsonl
 HALT

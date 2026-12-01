@@ -3,6 +3,10 @@
 # They are not a recommendation. Choose your own.
 
 broker:
+  type: ibkr          # ibkr = trade over the IBKR API
+                      # manual = brokerages with no API (e.g. Robinhood): `pe` prints the orders,
+                      #          you place them in the app. Set fractional: true for dollar amounts.
+  holdings_file: holdings.yaml   # manual mode only; copy holdings.example.yaml
   host: 127.0.0.1
   port: 4001          # IB Gateway LIVE = 4001 (TWS live = 7496). Paper would be 4002 / 7497.
   client_id: 17

@@ -14,6 +14,8 @@ class ConfigError(ValueError):
 
 @dataclass
 class BrokerConfig:
+    type: str = "ibkr"                    # ibkr | manual (no API: you place orders yourself)
+    holdings_file: str = "holdings.yaml"  # manual mode only
     host: str = "127.0.0.1"
     port: int = 4001
     client_id: int = 17
@@ -78,10 +80,15 @@ def parse_config(raw: dict) -> Config:
     if mode not in ("buy_only", "rebalance"):
         raise ConfigError("mode must be 'buy_only' or 'rebalance'")
 
+    broker_raw = dict(raw.get("broker") or {})
+    if str(broker_raw.get("type", "ibkr")).lower() not in ("ibkr", "manual"):
+        raise ConfigError("broker.type must be 'ibkr' or 'manual'")
+    broker_raw["type"] = str(broker_raw.get("type", "ibkr")).lower()
+
     targets = [Target(instrument_from_dict(t), float(t.get("weight", 0))) for t in raw.get("targets", [])]
 
     return Config(
-        broker=BrokerConfig(**(raw.get("broker") or {})),
+        broker=BrokerConfig(**broker_raw),
         guardrails=Guardrails(
             max_order_usd=float(g.get("max_order_usd", 1000)),
             max_run_usd=float(g.get("max_run_usd", 2500)),

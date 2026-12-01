@@ -15,13 +15,14 @@ from pathlib import Path
 BLOCKED_PATHS = [
     re.compile(r"(^|/)config(\.[^/]+)?\.yaml$"),   # real config (example is allowed below)
     re.compile(r"(^|/)targets[^/]*\.yaml$"),
+    re.compile(r"(^|/)holdings[^/]*\.yaml$"),
     re.compile(r"(^|/)logs/"),
     re.compile(r"\.jsonl$"),
     re.compile(r"(^|/)\.env"),
     re.compile(r"(^|/)HALT$"),
     re.compile(r"\.(pem|key)$"),
 ]
-ALLOWED_PATHS = {"config.example.yaml"}
+ALLOWED_PATHS = {"config.example.yaml", "holdings.example.yaml"}
 
 PATTERNS = {
     "IBKR account id": re.compile(r"\b(?:U|DU|F|DF)\d{6,8}\b"),

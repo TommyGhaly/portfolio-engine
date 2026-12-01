@@ -83,9 +83,26 @@ pe halt / pe resume                  # kill switch
 
 **Status:** the IBKR adapter is written against `ib_async` but hasn't yet been run against a live Gateway. Run `pe status` and `pe plan` first, which are read-only, and start with small `max_order_usd` and `max_run_usd` caps.
 
+## Manual mode (Robinhood and other apps with no API)
+
+Robinhood has no official API for stocks, and unofficial ones need your password and break its terms. Manual mode keeps the planning and leaves order entry to you:
+
+```bash
+cp holdings.example.yaml holdings.yaml     # git-ignored; enter cash + holdings from the app
+pe --broker manual status                  # (or set broker.type: manual in config.yaml)
+pe --broker manual plan                    # "Buy $42.10 of AAA ..." checklist
+pe --broker manual run                     # same list; type DONE after placing them in the app
+```
+
+- Prices come from the latest Yahoo Finance close, or from a `prices:` section in the holdings file.
+- Set `fractional: true` to get dollar amounts, which is how Robinhood's fractional orders work. Leave it false for whole shares.
+- Typing `DONE` updates `holdings.yaml` with **estimated** fills and writes the run to the ledger. Then correct cash and quantities to what the app shows.
+- Nothing contacts the brokerage. `pe order` is turned off in this mode.
+- The dashboard's Account tab has a **Manual (holdings file)** source.
+
 ## Privacy
 
-`config.yaml`, `targets*.yaml`, `logs/`, `.env` and `HALT` are git-ignored. `scripts/check_private.py` runs as a pre-commit hook. It blocks those files and any staged text that looks like an IBKR account id, an account or routing number, a card number, an API key or a token.
+`config.yaml`, `holdings*.yaml`, `targets*.yaml`, `logs/`, `.env` and `HALT` are git-ignored. `scripts/check_private.py` runs as a pre-commit hook. It blocks those files and any staged text that looks like an IBKR account id, an account or routing number, a card number, an API key or a token.
 
 ## Disclaimer
 

@@ -1,0 +1,15 @@
+# Manual mode: for brokerages with no supported trading API (e.g. Robinhood).
+# Copy to holdings.yaml (git-ignored) and enter what your app shows.
+# Symbols below are PLACEHOLDERS showing the format.
+
+cash: 250.00                 # uninvested buying power
+
+positions:
+  - { symbol: AAA, quantity: 6.13 }          # stock or ETF; fractional quantities are fine
+  - { symbol: BBB, quantity: 1 }
+  - { symbol: BTC, type: CRYPTO, quantity: 0.002 }
+
+# Optional: fixed prices instead of downloading the latest close from Yahoo Finance.
+# Useful for symbols Yahoo doesn't carry.
+# prices:
+#   AAA: 101.25

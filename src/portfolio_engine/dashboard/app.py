@@ -256,6 +256,16 @@ def demo_snapshot(cfg):
     return b.snapshot([t.instrument for t in cfg.targets])
 
 
+def manual_snapshot(cfg):
+    from portfolio_engine.brokers.manual import ManualBroker
+    b = ManualBroker(cfg.broker.holdings_file)
+    b.connect(readonly=True)
+    try:
+        return b.snapshot([t.instrument for t in cfg.targets])
+    finally:
+        b.disconnect()
+
+
 def live_snapshot(cfg):
     from portfolio_engine.brokers.ibkr import IBKRBroker
     asyncio.set_event_loop(asyncio.new_event_loop())        # ib_async needs a loop in Streamlit's thread
@@ -270,11 +280,25 @@ def live_snapshot(cfg):
 
 def account_tab() -> None:
     c1, c2 = st.columns([2, 3])
-    mode = c1.radio("Source", ["Demo (simulated account)", "Live IBKR (read-only)"], horizontal=True)
+    mode = c1.radio("Source", ["Demo (simulated account)", "Manual (holdings file)",
+                               "Live IBKR (read-only)"], horizontal=True)
+    manual = mode.startswith("Manual")
     if mode.startswith("Demo"):
         cfg = parse_config(DEMO_CFG)
         snap = demo_snapshot(cfg)
         c2.info("Demo data: a made-up account so you can see the layout. Nothing here is real.")
+    elif manual:
+        try:
+            cfg = load_config(Path("config.yaml"))
+            snap = manual_snapshot(cfg)
+        except ConfigError as e:
+            st.error(str(e))
+            return
+        except Exception as e:     # price download failed, etc.
+            st.error(f"Could not price the holdings file: {e}")
+            return
+        c2.info(f"From `{cfg.broker.holdings_file}` on this computer, priced at the latest close. "
+                "For brokerages with no API, such as Robinhood.")
     else:
         try:
             cfg = load_config(Path("config.yaml"))
@@ -330,7 +354,11 @@ def account_tab() -> None:
             st.warning("⚠ " + av.guardrail_msg)
         else:
             st.success("✓ Guardrails would pass.")
-        st.caption("To actually place these, run `pe run` in the terminal and type CONFIRM.")
+        if manual:
+            st.caption("Run `pe run --broker manual` for the list to enter in your app. "
+                       "Type DONE after placing them to update the holdings file.")
+        else:
+            st.caption("To actually place these, run `pe run` in the terminal and type CONFIRM.")
 
     if not av.untargeted.empty:
         st.markdown("##### Held but not in your targets (left untouched)")
