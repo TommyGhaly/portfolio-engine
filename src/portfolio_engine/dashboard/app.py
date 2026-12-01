@@ -42,6 +42,53 @@ METHOD_COLOR = {m: SERIES[i] for i, m in enumerate(OPTIMIZERS)}      # fixed by 
 METHOD_COLOR[YOUR_MIX] = SERIES[7]
 FONT = "Source Sans, -apple-system, sans-serif"   # match Streamlit's text
 
+# ---------------------------------------------------------------- plain-language names
+# Internal keys stay as-is (code, CLI, cache); these are only what the screen shows.
+NAME = {
+    YOUR_MIX: "Your current mix",
+    "equal": "Equal split",
+    "inverse_vol": "Calm-weighted",
+    "min_var": "Lowest risk",
+    "risk_parity": "Equal risk",
+    "hrp": "Clustered equal risk",
+    "max_sharpe": "Best return per risk",
+    "mean_variance": "Return-seeking",
+}
+EXPLAIN = {
+    "equal": "Same dollars in every holding.",
+    "inverse_vol": "More money in steadier assets, less in jumpy ones.",
+    "min_var": "The mix that swung the least, using how assets move together.",
+    "risk_parity": "Each holding contributes the same amount of risk.",
+    "hrp": "Groups assets that move alike, then spreads risk across the groups (HRP).",
+    "max_sharpe": "Chases the highest forecast return per unit of risk. Uses return forecasts, "
+                  "which are noisy.",
+    "mean_variance": "Leans into forecast returns with a risk penalty. Uses return forecasts.",
+}
+RISK_MODEL_NAME = {"sample": "Plain history", "ewma": "Recent days count more",
+                   "ledoit_wolf": "Stabilized history (recommended)", "pca": "Factor model"}
+STAT_NAME = {
+    "CAGR": "Yearly return", "Vol": "Volatility", "Sharpe": "Return per risk",
+    "Sortino": "Return per downside risk", "MaxDD": "Worst drop", "Calmar": "Return per worst drop",
+    "VaR95": "Bad day", "CVaR95": "Very bad day (avg.)", "Turnover/yr": "Traded per year",
+}
+STAT_HELP = {
+    "Yearly return": "Average growth per year, compounded (CAGR).",
+    "Volatility": "Typical yearly swing. Lower = smoother ride.",
+    "Return per risk": "Sharpe ratio: return divided by volatility. Higher is better; 1+ is strong.",
+    "Return per downside risk": "Sortino ratio: like Sharpe, but only counts drops as risk.",
+    "Worst drop": "Largest fall from a peak to a low (max drawdown).",
+    "Return per worst drop": "Calmar ratio: yearly return divided by the worst drop.",
+    "Bad day": "1 day in 20 lost at least this much (95% VaR).",
+    "Very bad day (avg.)": "Average loss on those worst 1-in-20 days (CVaR).",
+    "Traded per year": "How much of the portfolio was bought/sold per year. 1.0 = all of it once.",
+}
+SIGNAL_NAME = {"momentum": "Momentum (recent winners)", "reversal": "Short-term reversal",
+               "low_vol": "Low volatility", "trend": "Trend (above its average)"}
+
+
+def name(m: str) -> str:
+    return NAME.get(m, m)
+
 
 def style(fig: go.Figure, *, height: int = 380, pct_y: bool = False, money_y: bool = False) -> go.Figure:
     """Quiet chart chrome: transparent background (the card shows through), faint grid,
@@ -163,36 +210,55 @@ def cached_sim(prices, weights_items, years, initial, monthly, paths, engine):
 
 def research_tab() -> None:
     with st.container(border=True):
-        c1, c2, c3, c4, c5 = st.columns([3, 1.2, 1.2, 1, 1])
+        c1, c2, c3 = st.columns([3, 1.2, 1.2])
         has_holdings = Path(HOLDINGS_FILE).exists()
-        sources = (["My holdings"] if has_holdings else []) + ["Tickers", "Synthetic demo"]
-        src = c1.radio("Data", sources, horizontal=True, label_visibility="collapsed")
+        sources = (["My holdings"] if has_holdings else []) + ["Pick tickers", "Made-up demo data"]
+        src = c1.radio("What to test", sources, horizontal=True,
+                       help="My holdings uses holdings.yaml. Pick tickers lets you try any symbols. "
+                            "Demo data is random and needs no download.")
         mine = src == "My holdings"
         if mine:
             extra = tuple(t.strip().upper() for t in c1.text_input(
-                "Also test (optional, space-separated)", "",
-                help="Add tickers to the backtest alongside your holdings, e.g. BND GLD.").split() if t.strip())
+                "Also try adding (optional)", "", placeholder="e.g. BND GLD",
+                help="Extra tickers to include in the test alongside what you own.").split() if t.strip())
             synthetic = 0
             tickers = ()
-        elif src == "Tickers":
+        elif src == "Pick tickers":
             tickers = tuple(t.strip().upper() for t in
-                            c1.text_input("Tickers (space-separated)", "SPY TLT GLD").split() if t.strip())
+                            c1.text_input("Tickers, separated by spaces", "SPY TLT GLD").split() if t.strip())
             synthetic = 0
         else:
-            synthetic = c1.slider("Synthetic assets", 3, 15, 8)
+            synthetic = c1.slider("How many made-up assets", 3, 15, 8)
             tickers = ()
-        start = str(c2.date_input("Start", pd.Timestamp("2012-01-01")))
+        start = str(c2.date_input("Test from", pd.Timestamp("2012-01-01"),
+                                  help="Start of the price history. Earlier = more market conditions "
+                                       "tested, but newer holdings may get left out."))
         fixed = ()
-        cov = c3.selectbox("Risk model", list(COV_MODELS), index=list(COV_MODELS).index("ledoit_wolf"))
-        rebalance = c4.selectbox("Rebalance", ["M", "Q", "W"], format_func=
-                                 {"M": "Monthly", "Q": "Quarterly", "W": "Weekly"}.get)
-        cost = c5.number_input("Cost (bps)", 0.0, 100.0, 5.0, 1.0)
+        rebalance = c3.selectbox("Rebalance every", ["M", "Q", "W"],
+                                 format_func={"M": "Month", "Q": "Quarter", "W": "Week"}.get,
+                                 help="How often each strategy resets to its target weights.")
         c6, c7 = st.columns([3, 2])
-        methods = c6.multiselect("Optimizers", list(OPTIMIZERS), default=list(OPTIMIZERS))
-        max_w = c7.slider("Max weight per asset", 0.1, 1.0, 1.0, 0.05)
+        methods = c6.multiselect("Strategies to compare", list(OPTIMIZERS), default=list(OPTIMIZERS),
+                                 format_func=name,
+                                 help="Different rules for splitting money between holdings:\n\n" +
+                                      "\n".join(f"- **{NAME[m]}:** {EXPLAIN[m]}" for m in OPTIMIZERS))
+        max_pct = c7.slider("Most allowed in any one holding", 10, 100, 100, 5, format="%d%%",
+                            help="Caps each holding's share so no strategy can go all-in on one asset.")
+        max_w = max_pct / 100
+        with st.expander("Advanced settings"):
+            a1, a2 = st.columns(2)
+            cov = a1.selectbox("How risk is measured", list(COV_MODELS),
+                               index=list(COV_MODELS).index("ledoit_wolf"), format_func=RISK_MODEL_NAME.get,
+                               help="How the strategies estimate which assets move together. "
+                                    "'Stabilized' smooths out noise in the history and is a good default.")
+            cost_pct = a2.number_input("Trading cost per trade (%)", 0.0, 1.0, 0.05, 0.01, format="%.2f",
+                                       help="Charged on every dollar traded at each rebalance (spreads, "
+                                            "slippage). Robinhood has no commission, but spreads still cost "
+                                            "a little.")
+            cost = cost_pct * 100                      # engine works in basis points
 
     if not methods:
-        st.info("Pick at least one optimizer.")
+        st.info("Pick at least one strategy to compare.")
         return
     snap = None
     if mine:
@@ -205,14 +271,14 @@ def research_tab() -> None:
         values = {V._price_symbol(p.instrument): p.value for p in snap.positions.values()}
         mix = {s: v for s, v in values.items() if s in prices.columns and v > 0}
         fixed = ((YOUR_MIX, tuple(mix.items())),)
-        note = (f"Backtesting your holdings ({', '.join(mix)}) from {prices.index[0]:%b %Y}, the first date "
-                f"they all traded. **{YOUR_MIX}** keeps today's dollar weights fixed.")
+        note = (f"Testing your holdings ({', '.join(mix)}) from {prices.index[0]:%b %Y}, the first date "
+                f"they all traded. **{name(YOUR_MIX)}** keeps today's dollar weights fixed.")
         if skipped:
             note += f" Left out (not enough history): {', '.join(skipped)}."
-        st.caption(note + " Backtesting the mix you hold today has hindsight built in: you picked "
+        st.caption(note + " Testing the mix you hold today has hindsight built in: you picked "
                    "these partly because of how they did.")
     elif not methods or (src == "Tickers" and len(tickers) < 2):
-        st.info("Pick at least two tickers and one optimizer.")
+        st.info("Enter at least two tickers.")
         return
     else:
         try:
@@ -235,57 +301,65 @@ def research_tab() -> None:
     best = rv.stats["Sharpe"].idxmax()
     shallow = rv.stats["MaxDD"].idxmax()
     t1, t2, t3, t4 = st.columns(4)
-    tile(t1, "Period", f"{rv.equity.index[0]:%Y}–{rv.equity.index[-1]:%Y}")
-    tile(t2, "Assets", f"{prices.shape[1]}")
-    tile(t3, f"Best Sharpe · {best}", f"{rv.stats.loc[best, 'Sharpe']:.2f}")
-    tile(t4, f"Shallowest drawdown · {shallow}", f"{rv.stats.loc[shallow, 'MaxDD']:.1%}")
+    tile(t1, "Years tested", f"{rv.equity.index[0]:%Y}–{rv.equity.index[-1]:%Y}")
+    tile(t2, "Holdings in the test", f"{prices.shape[1]}")
+    tile(t3, f"Best return per risk · {name(best)}", f"{rv.stats.loc[best, 'Sharpe']:.2f}",
+         help=STAT_HELP["Return per risk"])
+    tile(t4, f"Smallest worst drop · {name(shallow)}", f"{rv.stats.loc[shallow, 'MaxDD']:.1%}",
+         help=STAT_HELP["Worst drop"])
 
     # --- growth + drawdown
     left, right = st.columns(2)
     fig = go.Figure()
     for m in lines:
-        fig.add_scatter(x=rv.equity.index, y=rv.equity[m], name=m, mode="lines",
+        fig.add_scatter(x=rv.equity.index, y=rv.equity[m], name=name(m), mode="lines",
                         line=dict(width=3 if m == YOUR_MIX else 2, color=METHOD_COLOR[m]),
-                        hovertemplate=f"{m}: %{{y:$.2f}}<extra></extra>")
-    fig.update_layout(title="Growth of $1 (log scale: equal % moves look equal)", hovermode="x unified")
-    chart(style(fig, money_y=False).update_yaxes(type="log", tickprefix="$"), left)
+                        hovertemplate=f"{name(m)}: %{{y:$.2f}}<extra></extra>")
+    fig.update_layout(title="What $1 grew to (log scale: equal % moves look equal)", hovermode="x unified")
+    chart(style(fig).update_yaxes(type="log", dtick=1, tickformat="$,.0f"), left)   # $1, $10, $100
 
     fig = go.Figure()
     for m in lines:
-        fig.add_scatter(x=rv.drawdown.index, y=rv.drawdown[m], name=m, mode="lines",
+        fig.add_scatter(x=rv.drawdown.index, y=rv.drawdown[m], name=name(m), mode="lines",
                         line=dict(width=3 if m == YOUR_MIX else 2, color=METHOD_COLOR[m]),
-                        hovertemplate=f"{m}: %{{y:.1%}}<extra></extra>")
-    fig.update_layout(title="Drawdown from peak", hovermode="x unified")
+                        hovertemplate=f"{name(m)}: %{{y:.1%}}<extra></extra>")
+    fig.update_layout(title="How far below its last high (drawdown)", hovermode="x unified")
     chart(style(fig, pct_y=True), right)
 
     # --- stats table
-    st.markdown("##### Performance")
-    pct = ["CAGR", "Vol", "MaxDD", "VaR95", "CVaR95"]
-    st.dataframe(rv.stats.style.format({c: "{:.1%}" for c in pct} |
-                                       {c: "{:.2f}" for c in rv.stats.columns if c not in pct}),
-                 width="stretch")
-    st.caption("Past performance in a backtest does not predict future returns.")
+    st.markdown("##### How each strategy did")
+    table = rv.stats.rename(columns=STAT_NAME, index=name)
+    table.index.name = "Strategy"
+    pct = [STAT_NAME[c] for c in ("CAGR", "Vol", "MaxDD", "VaR95", "CVaR95")]
+    st.dataframe(table.style.format({c: "{:.1%}" for c in pct} |
+                                    {c: "{:.2f}" for c in table.columns if c not in pct}),
+                 width="stretch",
+                 column_config={c: st.column_config.Column(help=STAT_HELP.get(c)) for c in table.columns})
+    st.caption("Hover a column name for what it means. Past results in a backtest don't predict future returns.")
 
     if mine:
         diversify_section(snap)
 
     # --- allocation for one method
-    st.markdown("##### Allocation")
+    st.markdown("##### What a strategy would hold today")
     a1, a2 = st.columns([1, 3])
-    pick = a1.selectbox("Method", methods, index=methods.index("hrp") if "hrp" in methods else 0)
+    pick = a1.selectbox("Strategy", methods, index=methods.index("hrp") if "hrp" in methods else 0,
+                        format_func=name, help="Also used for the simulation below.")
+    a1.caption(EXPLAIN[pick])
     alloc = V.current_allocation(prices, pick, cov_model=cov, max_weight=max_w, alpha_weights=dict(alpha))
-    tile(a1, "Expected annual vol", f"{alloc.attrs['vol']:.1%}")
-    if alloc.attrs["uses_forecasts"]:
-        a1.caption("This method relies on return forecasts, which are noisy.")
+    tile(a1, "Expected yearly swing", f"{alloc.attrs['vol']:.1%}", help=STAT_HELP["Volatility"])
 
     fig = go.Figure()
-    fig.add_bar(x=alloc.index, y=alloc["weight"], name="Weight", marker_color=SERIES[0],
+    fig.add_bar(x=alloc.index, y=alloc["weight"], name="Share of money", marker_color=SERIES[0],
                 hovertemplate="%{x}: %{y:.1%} of capital<extra></extra>")
     fig.add_bar(x=alloc.index, y=alloc["risk_share"], name="Share of risk", marker_color=SERIES[1],
                 hovertemplate="%{x}: %{y:.1%} of risk<extra></extra>")
-    fig.update_layout(title=f"Today's {pick} weights vs. where the risk comes from",
+    fig.update_layout(title=f"{name(pick)}: where the money goes vs. where the risk comes from",
                       barmode="group", bargap=0.35, bargroupgap=0.08)
     chart(style(fig, pct_y=True, height=340), a2)
+
+    if mine:
+        how_to_get_there(snap, pick, alloc["weight"])
 
     w = rv.weights[pick]
     fig = go.Figure()
@@ -294,65 +368,148 @@ def research_tab() -> None:
                         line=dict(width=2, color=PAGE),
                         fillcolor=SERIES[i % len(SERIES)] if i < len(SERIES) else NEUTRAL,
                         hovertemplate=f"{col}: %{{y:.1%}}<extra></extra>")
-    fig.update_layout(title=f"{pick} weights at each rebalance", hovermode="x unified")
+    fig.update_layout(title=f"{name(pick)}: how its mix changed over time", hovermode="x unified")
     chart(style(fig, pct_y=True, height=320))
     if len(w.columns) > len(SERIES):
         st.caption("Assets beyond the eighth share a neutral gray; see the table above for exact weights.")
 
     # --- simulation
-    st.markdown("##### Monte Carlo with monthly contributions")
+    st.markdown("##### What could happen from here (simulation)")
+    st.caption(f"Runs thousands of possible futures for the **{name(pick)}** mix, adding money every month.")
     s1, s2, s3, s4, s5 = st.columns(5)
-    years = s1.slider("Years", 5, 40, 20)
+    years = s1.slider("Years ahead", 5, 40, 20)
     initial = s2.number_input("Starting amount ($)", 0.0, 1e7, 1000.0, 100.0)
-    monthly = s3.number_input("Monthly contribution ($)", 0.0, 1e5, 200.0, 25.0)
-    engine = s4.selectbox("Engine", ["bootstrap", "gbm"],
-                          format_func={"bootstrap": "Bootstrap history", "gbm": "Normal (GBM)"}.get)
-    paths = s5.select_slider("Paths", [500, 1000, 2000, 5000], 2000)
+    monthly = s3.number_input("Added each month ($)", 0.0, 1e5, 200.0, 25.0)
+    engine = s4.selectbox("Simulate using", ["bootstrap", "gbm"],
+                          format_func={"bootstrap": "Reshuffled real history",
+                                       "gbm": "Smooth bell-curve model"}.get,
+                          help="Reshuffled history keeps real crashes and fat tails (bootstrap). "
+                               "The bell-curve model is smoother and tends to understate crashes (GBM).")
+    paths = s5.select_slider("Number of futures", [500, 1000, 2000, 5000], 2000,
+                             help="More futures = steadier percentiles, slower to compute.")
     bands, summ = cached_sim(prices, tuple(alloc["weight"].items()), years, initial, monthly, paths, engine)
 
     yrs = bands.index / 12
     fig = go.Figure()
     fig.add_scatter(x=yrs, y=bands["p95"], line=dict(width=0), showlegend=False, hoverinfo="skip")
     fig.add_scatter(x=yrs, y=bands["p5"], fill="tonexty", fillcolor=BAND[0], line=dict(width=0),
-                    name="5th–95th percentile", hoverinfo="skip")
+                    name="9 in 10 futures landed here", hoverinfo="skip")
     fig.add_scatter(x=yrs, y=bands["p75"], line=dict(width=0), showlegend=False, hoverinfo="skip")
     fig.add_scatter(x=yrs, y=bands["p25"], fill="tonexty", fillcolor=BAND[1], line=dict(width=0),
-                    name="25th–75th percentile", hoverinfo="skip")
-    fig.add_scatter(x=yrs, y=bands["p50"], name="Median", line=dict(width=2, color=MEDIAN),
+                    name="Middle half of futures", hoverinfo="skip")
+    fig.add_scatter(x=yrs, y=bands["p50"], name="Typical (median)", line=dict(width=2, color=MEDIAN),
                     hovertemplate="Year %{x:.1f}<br>Median %{y:$,.0f}<extra></extra>")
     fig.add_scatter(x=yrs, y=bands["contributed"], name="Total contributed",
                     line=dict(width=2, color=NEUTRAL, dash="dash"),
                     hovertemplate="Contributed %{y:$,.0f}<extra></extra>")
-    fig.update_layout(title=f"Range of outcomes using today's {pick} weights", hovermode="x unified")
+    fig.update_layout(title=f"Range of outcomes: {name(pick)}", hovermode="x unified")
     fig.update_xaxes(title_text="Years")
     chart(style(fig, money_y=True, height=380))
 
     m1, m2, m3, m4 = st.columns(4)
-    tile(m1, "Contributed", money(summ["contributed"]))
-    tile(m2, "Median outcome", money(summ["p50"]))
-    tile(m3, "Bad case (5th pct)", money(summ["p5"]))
-    tile(m4, "Chance below contributed", f"{summ['prob_below_contributed']:.1%}")
+    tile(m1, "You'd put in", money(summ["contributed"]))
+    tile(m2, "Typical result", money(summ["p50"]), help="Half the futures ended above this, half below.")
+    tile(m3, "Bad case", money(summ["p5"]), help="Only 1 future in 20 ended lower than this.")
+    tile(m4, "Chance of ending below what you put in", f"{summ['prob_below_contributed']:.1%}")
     st.caption("Simulations resample the past; they are not forecasts.")
 
     # --- signal quality
-    st.markdown("##### Alpha signal quality")
+    st.markdown("##### Do stock-picking signals work on these holdings?")
+    st.caption("Each signal ranks the holdings every month. This checks whether higher-ranked ones "
+               "actually did better the next month.")
     if prices.shape[1] < 5:
-        st.info("Signal quality needs at least 5 assets. Ranking 3–4 assets gives an IC that can only "
-                "take a handful of values, which is noise, not evidence. Add more tickers to see it.")
+        st.info("This needs at least 5 holdings. Ranking 3–4 assets can only come out a handful of ways, "
+                "so the result would be noise, not evidence. Add more tickers to see it.")
     else:
         roll, summary = cached_signals(prices)
         fig = go.Figure()
         for i, col in enumerate(roll.columns):
-            fig.add_scatter(x=roll.index, y=roll[col], name=col, mode="lines",
+            fig.add_scatter(x=roll.index, y=roll[col], name=SIGNAL_NAME.get(col, col), mode="lines",
                             line=dict(width=2, color=SERIES[i]),
-                            hovertemplate=f"{col}: %{{y:.2f}}<extra></extra>")
+                            hovertemplate=f"{SIGNAL_NAME.get(col, col)}: %{{y:.2f}}<extra></extra>")
         fig.add_hline(y=0, line=dict(color=NEUTRAL, width=1))
-        fig.update_layout(title="Rolling information coefficient (signal vs. next month's returns)",
+        fig.update_layout(title="Ranking accuracy over time (above 0 = ranked in the right order)",
                           hovermode="x unified")
         chart(style(fig, height=320))
-        st.dataframe(summary.style.format({"mean_ic": "{:.3f}", "ic_ir": "{:.2f}", "hit_rate": "{:.0%}",
-                                           "n": "{:.0f}"}), width="stretch")
-        st.caption("IC above zero means the signal ranked assets in the right order. With few assets it is noisy.")
+        sig = summary.rename(index=lambda k: SIGNAL_NAME.get(k, k),
+                             columns={"mean_ic": "Avg. ranking accuracy", "ic_ir": "Consistency",
+                                      "hit_rate": "Months it worked", "n": "Months tested"})
+        sig.index.name = "Signal"
+        st.dataframe(sig.style.format({"Avg. ranking accuracy": "{:.3f}", "Consistency": "{:.2f}",
+                                       "Months it worked": "{:.0%}", "Months tested": "{:.0f}"}),
+                     width="stretch", column_config={
+                         "Avg. ranking accuracy": st.column_config.Column(
+                             help="Information coefficient (IC): correlation between the ranking and next "
+                                  "month's returns. 0.05 is already useful; 0 is a coin flip."),
+                         "Consistency": st.column_config.Column(
+                             help="IC IR: average accuracy divided by how much it varies. Above 0.5 is steady."),
+                     })
+        st.caption("With only a handful of holdings these numbers are noisy.")
+
+
+def how_to_get_there(snap, pick: str, strategy_w: pd.Series) -> None:
+    """Turn a strategy's weights into concrete steps from what you hold today."""
+    from portfolio_engine.brokers.manual import yahoo_symbol
+    from portfolio_engine.contribute import (FREQUENCIES, path_to_target, plan_contribution,
+                                             strategy_weights_for)
+    st.markdown(f"##### How to get your holdings to {name(pick)}")
+    b1, b2, b3 = st.columns([1, 1, 2])
+    budget = b1.number_input("Budget per contribution ($)", 1.0, 1e6, 100.0, 25.0, key="reach_budget")
+    freq = b2.selectbox("How often", list(FREQUENCIES), index=2, format_func=str.title, key="reach_freq")
+    tol = b3.select_slider("Close enough when every holding is within", [1, 2, 3, 5], 2,
+                           format_func=lambda x: f"{x} percentage points", key="reach_tol")
+    weights = strategy_weights_for(snap, strategy_w.to_dict(), yahoo_symbol)
+    path = path_to_target(snap, weights, budget, tolerance=tol / 100)
+    nxt = plan_contribution(snap, weights, budget)
+
+    left, right = st.columns(2)
+    with left.container(border=True):
+        st.markdown("**Option A: buy only (no selling, no taxes)**")
+        n = path.contributions_needed
+        when = (pd.Timestamp.today() + pd.Timedelta(days=365 * n / FREQUENCIES[freq])) if n else None
+        st.markdown(
+            (f"- **{n} {freq} contributions** of {money(budget)} gets every holding within {tol} points "
+             f"of target (about **{when:%b %Y}**, {money(n * budget)} in total)."
+             if n else f"- Not within {tol} points even after 600 contributions of {money(budget)}; "
+                       "try a bigger budget or Option B.") + "\n" +
+            (f"- Hitting the target **exactly** by buying alone takes about "
+             f"**{money(path.new_money_exact)}** of new money."
+             if np.isfinite(path.new_money_exact) else
+             "- It can't be hit exactly by buying alone, because the strategy holds 0% of something "
+             "you own; buying only shrinks that holding's share over time.") + "\n"
+            "- Each contribution goes to whatever is furthest below target, so overweight holdings "
+            "simply stop getting new money until the rest catch up.")
+        st.markdown(f"**Your next {money(nxt.invested)} contribution**")
+        if nxt.orders.empty:
+            st.write("Nothing to buy: everything is at or above target.")
+        else:
+            st.dataframe(nxt.orders.style.format({"dollars": "${:,.2f}", "shares": "{:.6f}",
+                                                  "price": "${:,.2f}"}),
+                         hide_index=True, width="stretch")
+    with right.container(border=True):
+        st.markdown("**Option B: rebalance now (sell and buy, no new money)**")
+        if path.rebalance.empty:
+            st.write("You're already at this mix.")
+        else:
+            st.dataframe(path.rebalance.style.format({"dollars": "${:,.2f}", "shares": "{:.6f}",
+                                                      "price": "${:,.2f}"}),
+                         hide_index=True, width="stretch")
+            sells = path.rebalance.query("action == 'Sell'")["dollars"].sum()
+            st.caption(f"Sell about {money(sells)}, then buy with the proceeds; place the sells first. "
+                       "Selling a holding that's up is a taxable gain unless it's in a retirement "
+                       "account. The holdings file doesn't know your cost basis, so check the tax "
+                       "impact in Robinhood before selling.")
+    g = path.gap
+    fig = go.Figure()
+    fig.add_bar(x=g["symbol"], y=g["now"], name="You now", marker_color=SERIES[0],
+                hovertemplate="%{x} now: %{y:.1%}<extra></extra>")
+    fig.add_bar(x=g["symbol"], y=g["target"], name=name(pick), marker_color=SERIES[1],
+                hovertemplate=f"%{{x}} in {name(pick)}: %{{y:.1%}}<extra></extra>")
+    fig.update_layout(title=f"Your mix vs. {name(pick)}", barmode="group", bargap=0.35, bargroupgap=0.08)
+    chart(style(fig, pct_y=True, height=300))
+    st.caption("Steps computed at today's prices; real prices move between contributions. Holdings "
+               "with too little history for the strategy keep their current share. This shows how to "
+               "reach a mix you choose. It's not a recommendation to choose it.")
 
 
 @st.cache_data(show_spinner="Testing diversifiers…", ttl=3600)

@@ -149,3 +149,80 @@ def schedule_test(port_returns: pd.Series, total: float, months: int) -> pd.Data
     df = pd.DataFrame(rows)
     df.attrs["windows"] = len(starts)
     return df
+
+
+# ------------------------------------------------------------------ reaching a target mix
+
+def strategy_weights_for(snap: Snapshot, weights_by_symbol: dict[str, float],
+                         symbol_of=lambda i: i.symbol) -> dict[str, float]:
+    """Map a strategy's weights (by price symbol) onto the holdings (by instrument key).
+    Holdings the strategy didn't cover (e.g. too little history) keep today's share."""
+    held = {k: p for k, p in snap.positions.items() if p.value > 0}
+    total = sum(p.value for p in held.values())
+    covered = {k: weights_by_symbol[symbol_of(p.instrument)] for k, p in held.items()
+               if symbol_of(p.instrument) in weights_by_symbol}
+    kept = {k: p.value / total for k, p in held.items() if k not in covered}
+    rest = 1 - sum(kept.values())
+    s = sum(covered.values()) or 1.0
+    return {k: rest * w / s for k, w in covered.items()} | kept
+
+
+@dataclass
+class PathToTarget:
+    gap: pd.DataFrame               # per holding: now %, target %, $ now, $ at target
+    new_money_exact: float          # buy-only dollars to hit the target exactly (inf if impossible)
+    contributions_needed: int | None  # at `budget` per contribution, to get within `tolerance`
+    tolerance: float
+    rebalance: pd.DataFrame         # sell/buy list to get there today with no new money
+    turnover: float                 # dollars traded in the rebalance
+
+
+def path_to_target(snap: Snapshot, weights: dict[str, float], budget: float, *,
+                   tolerance: float = 0.02, max_contributions: int = 600,
+                   fractional: bool = True) -> PathToTarget:
+    """Two ways from today's holdings to a target mix.
+
+    Buy only: the exact new money needed is the total T at which every holding's
+    current value fits under its target (T = max value_i / weight_i). In practice you
+    get close much sooner, so it also counts contributions of `budget` until every
+    weight is within `tolerance` (e.g. 2 percentage points) of target.
+    Rebalance: sells overweights and buys underweights today, using no new money."""
+    held = {k: p for k, p in snap.positions.items() if p.value > 0}
+    total = sum(p.value for p in held.values())
+    now = {k: p.value / total for k, p in held.items()}
+
+    impossible = any(weights.get(k, 0) <= 0 for k in held)
+    T = np.inf if impossible else max(p.value / weights[k] for k, p in held.items())
+    new_money = max(0.0, T - total)
+
+    # count contributions until within tolerance (constant prices)
+    targets = _targets(snap, weights)
+    positions = {k: replace(p) for k, p in snap.positions.items()}
+    prices = {k: p.price for k, p in snap.positions.items()}
+
+    def worst_gap(pos):
+        tot = sum(p.value for p in pos.values() if p.value > 0)
+        return max(abs(pos[k].value / tot - weights.get(k, 0)) for k in held)
+
+    needed = 0 if worst_gap(positions) <= tolerance else None
+    if needed is None and budget > 0:
+        for i in range(1, max_contributions + 1):
+            orders = plan_trades(Snapshot(cash=budget, positions=positions, prices=prices), targets,
+                                 mode="buy_only", fractional=fractional, min_trade_usd=1.0,
+                                 cash_buffer_usd=0)
+            for o in orders:
+                positions[o.instrument.key].quantity += o.quantity
+            if worst_gap(positions) <= tolerance:
+                needed = i
+                break
+
+    reb_orders = plan_trades(Snapshot(cash=0, positions=snap.positions, prices=prices), targets,
+                             mode="rebalance", fractional=fractional, min_trade_usd=1.0, cash_buffer_usd=0)
+    rebalance = pd.DataFrame([{"action": o.side.value.title(), "symbol": o.instrument.symbol,
+                               "dollars": o.est_value, "shares": o.quantity, "price": o.est_price}
+                              for o in reb_orders], columns=["action", "symbol", "dollars", "shares", "price"])
+    gap = pd.DataFrame([{"symbol": p.instrument.symbol, "now": now[k], "target": weights.get(k, 0.0),
+                         "value now $": p.value, "value at target $": weights.get(k, 0.0) * total}
+                        for k, p in held.items()]).sort_values("target", ascending=False)
+    return PathToTarget(gap.reset_index(drop=True), float(new_money), needed, tolerance, rebalance,
+                        float(rebalance["dollars"].sum()) if not rebalance.empty else 0.0)

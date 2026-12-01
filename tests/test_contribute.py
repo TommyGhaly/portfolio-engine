@@ -74,3 +74,45 @@ def test_schedule_test_rising_market_favours_lump_sum():
     assert res.loc["weekly", "contributions"] > res.loc["monthly", "contributions"]
     with pytest.raises(ValueError):
         schedule_test(r.iloc[:200], 1000, 6)
+
+
+# ------------------------------------------------------------------ reaching a target
+
+from portfolio_engine.contribute import path_to_target, strategy_weights_for  # noqa: E402
+
+
+def test_exact_buy_only_money_matches_formula():
+    s = snap()                                        # AAA 600, BBB 300, NEW 100  (total 1000)
+    w = {A.key: 0.3, B.key: 0.3, C.key: 0.4}
+    p = path_to_target(s, w, budget=100)
+    # AAA must fall to 30% by dilution: total = 600 / 0.3 = 2000 -> 1000 new dollars
+    assert p.new_money_exact == pytest.approx(1000)
+    assert p.contributions_needed is not None and p.contributions_needed <= 10
+
+
+def test_impossible_exactly_when_target_is_zero():
+    s = snap()
+    p = path_to_target(s, {A.key: 0.5, B.key: 0.5}, budget=100)   # NEW gets 0%
+    assert p.new_money_exact == float("inf")
+
+
+def test_rebalance_sells_overweight_and_balances_cash():
+    s = snap()
+    p = path_to_target(s, {A.key: 0.3, B.key: 0.3, C.key: 0.4}, budget=100)
+    r = p.rebalance.set_index("symbol")
+    assert r.loc["AAA", "action"] == "Sell" and r.loc["AAA", "dollars"] == pytest.approx(300, abs=0.5)
+    assert set(r.query("action == 'Buy'").index) == {"NEW"}
+    sells, buys = (r.query(f"action == '{a}'")["dollars"].sum() for a in ("Sell", "Buy"))
+    assert buys <= sells + 1e-6                        # buys are funded by the sells
+
+
+def test_already_there_needs_nothing():
+    s = snap()
+    p = path_to_target(s, {A.key: 0.6, B.key: 0.3, C.key: 0.1}, budget=100)
+    assert p.contributions_needed == 0 and p.new_money_exact == pytest.approx(0) and p.rebalance.empty
+
+
+def test_strategy_weights_keep_uncovered_holding_share():
+    w = strategy_weights_for(snap(), {"AAA": 0.5, "BBB": 0.5})
+    assert w[C.key] == pytest.approx(0.1)
+    assert w[A.key] == pytest.approx(0.45) and sum(w.values()) == pytest.approx(1)
