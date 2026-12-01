@@ -175,3 +175,26 @@ def test_research_view_fixed_mix(prices):
     assert list(rv.equity.columns) == ["your mix", "equal"]
     held = rv.weights["your mix"].iloc[-1]
     assert held[prices.columns[0]] == pytest.approx(0.7) and held.iloc[2:].sum() == 0
+
+
+def test_never_sell_view_has_dollars_beta_and_drift(prices):
+    px = prices.copy()
+    px.columns = ["SPY", "AAA", "BBB", "CCC", "DDD"]
+    start = pd.Series({"SPY": 0.5, "AAA": 0.5})
+    rv = V.never_sell_view(px, ["equal"], start_weights=start, start_value=1000, contribution=100,
+                           fixed={"your mix": start})
+    assert set(rv.stats.index) == {"your mix", "equal"}
+    assert {"Beta", "Final value", "Avg. drift"} <= set(rv.stats.columns)
+    assert rv.value["equal"].iloc[-1] == pytest.approx(rv.stats.loc["equal", "Final value"])
+    assert rv.contributed.iloc[-1] > 1000
+
+
+def test_diversification_tradeoff_columns(prices):
+    px, snap = _div_setup(prices)
+    hr = V.holdings_risk(snap, px, include_cash=False)
+    dv = V.diversification_view(hr, px, amount=200, candidates={"ZERO": "uncorrelated"})
+    row = dv.candidates.iloc[0]
+    assert row["beta change"] < 0                       # an uncorrelated fund cuts exposure
+    cost = row["return cost per 0.1 beta"]
+    assert cost == pytest.approx(-row["return change"] / -row["beta change"] * 0.1)
+    assert "return cost per 0.1 beta" in dv.candidates.attrs["sort options"]

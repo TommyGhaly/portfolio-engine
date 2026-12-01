@@ -70,6 +70,7 @@ STAT_NAME = {
     "CAGR": "Yearly return", "Vol": "Volatility", "Sharpe": "Return per risk",
     "Sortino": "Return per downside risk", "MaxDD": "Worst drop", "Calmar": "Return per worst drop",
     "VaR95": "Bad day", "CVaR95": "Very bad day (avg.)", "Turnover/yr": "Traded per year",
+    "Beta": "Market exposure (beta)", "Final value": "Ended with", "Avg. drift": "Avg. drift from target",
 }
 STAT_HELP = {
     "Yearly return": "Average growth per year, compounded (CAGR).",
@@ -81,6 +82,10 @@ STAT_HELP = {
     "Bad day": "1 day in 20 lost at least this much (95% VaR).",
     "Very bad day (avg.)": "Average loss on those worst 1-in-20 days (CVaR).",
     "Traded per year": "How much of the portfolio was bought/sold per year. 1.0 = all of it once.",
+    "Market exposure (beta)": "How much it moved with the S&P 500 (SPY). 1.0 = one-for-one; 0.5 = half as much.",
+    "Ended with": "Account value at the end, contributions included.",
+    "Avg. drift from target": "Average gap between the actual mix and the strategy's target (largest holding "
+                              "gap). Never selling means winners can run ahead of target.",
 }
 SIGNAL_NAME = {"momentum": "Momentum (recent winners)", "reversal": "Short-term reversal",
                "low_vol": "Low volatility", "trend": "Trend (above its average)"}
@@ -183,6 +188,14 @@ def cached_research(prices, methods, cov, max_w, lookback, rebalance, cost, alph
                            rebalance=rebalance, cost_bps=cost, alpha_weights=dict(alpha), fixed=fixed_w)
 
 
+@st.cache_data(show_spinner="Running never-sell backtests…")
+def cached_never_sell(prices, methods, cov, max_w, every, cost, alpha, fixed, start_items, start_value, monthly):
+    fixed_w = {name: pd.Series(dict(items)) for name, items in fixed}
+    return V.never_sell_view(prices, list(methods), start_weights=pd.Series(dict(start_items)),
+                             start_value=start_value, contribution=monthly, cov_model=cov, max_weight=max_w,
+                             every=every, cost_bps=cost, alpha_weights=dict(alpha), fixed=fixed_w)
+
+
 @st.cache_data(show_spinner="Downloading your holdings' history…", ttl=3600)
 def holdings_research_prices(symbols: tuple[str, ...], extra: tuple[str, ...], start: str):
     """Prices for the research tab: your holdings (minus ones too new to backtest) + extras."""
@@ -207,6 +220,35 @@ def cached_sim(prices, weights_items, years, initial, monthly, paths, engine):
 
 
 # ---------------------------------------------------------------- research tab
+
+def tradeoff_chart(stats: pd.DataFrame, lines: list[str]) -> None:
+    """Return vs exposure for each strategy: up and to the left is more return for less exposure."""
+    st.markdown("##### Exposure vs. return")
+    axes = {"Beta": "Market exposure (beta to SPY)", "Vol": "Volatility", "MaxDD": "Worst drop"}
+    axes = {k: v for k, v in axes.items() if k in stats.columns}
+    x_key = st.radio("Measure exposure as", list(axes), format_func=axes.get, horizontal=True,
+                     key="tradeoff_x", label_visibility="collapsed")
+    xs = -stats[x_key] if x_key == "MaxDD" else stats[x_key]          # bigger drop = more exposure
+    fig = go.Figure()
+    for m in lines:
+        if m not in stats.index:
+            continue
+        fig.add_scatter(x=[xs[m]], y=[stats.loc[m, "CAGR"]], mode="markers+text", name=name(m),
+                        text=[name(m)], textposition="top center", textfont=dict(size=11),
+                        marker=dict(size=14 if m == YOUR_MIX else 11, color=METHOD_COLOR[m],
+                                    line=dict(width=2, color=PAGE)),
+                        hovertemplate=f"{name(m)}<br>{axes[x_key]}: %{{x:.2f}}<br>"
+                                      "Yearly return: %{y:.1%}<extra></extra>", showlegend=False)
+    if YOUR_MIX in stats.index:
+        fig.add_vline(x=xs[YOUR_MIX], line=dict(color=NEUTRAL, width=1, dash="dot"))
+        fig.add_hline(y=stats.loc[YOUR_MIX, "CAGR"], line=dict(color=NEUTRAL, width=1, dash="dot"))
+    fig.update_layout(title="Up and to the left = more return for less exposure"
+                            + (" (dotted lines: your current mix)" if YOUR_MIX in stats.index else ""))
+    style(fig, pct_y=True, height=380)
+    fig.update_xaxes(title_text=axes[x_key], showgrid=True,
+                     tickformat=".2f" if x_key == "Beta" else ".0%")
+    chart(fig)
+
 
 def research_tab() -> None:
     with st.container(border=True):
@@ -234,9 +276,14 @@ def research_tab() -> None:
                                   help="Start of the price history. Earlier = more market conditions "
                                        "tested, but newer holdings may get left out."))
         fixed = ()
-        rebalance = c3.selectbox("Rebalance every", ["M", "Q", "W"],
+        never_sell = c3.toggle("Never sell", value=True,
+                               help="On: each strategy starts from your mix and is steered only by buying "
+                                    "with monthly contributions, like you invest. Off: each strategy resets "
+                                    "to its target every period, which means selling winners.")
+        rebalance = c3.selectbox("Add money every" if never_sell else "Rebalance every", ["M", "Q", "W"],
                                  format_func={"M": "Month", "Q": "Quarter", "W": "Week"}.get,
-                                 help="How often each strategy resets to its target weights.")
+                                 help="How often new money goes in (never sell) or each strategy resets to its "
+                                      "target weights (rebalancing).")
         c6, c7 = st.columns([3, 2])
         methods = c6.multiselect("Strategies to compare", list(OPTIMIZERS), default=list(OPTIMIZERS),
                                  format_func=name,
@@ -245,6 +292,15 @@ def research_tab() -> None:
         max_pct = c7.slider("Most allowed in any one holding", 10, 100, 100, 5, format="%d%%",
                             help="Caps each holding's share so no strategy can go all-in on one asset.")
         max_w = max_pct / 100
+        if never_sell:
+            n1, n2, _ = st.columns([1, 1, 3])
+            start_value = n1.number_input("Starting amount ($)", 0.0, 1e8,
+                                          1000.0 if not mine else 0.0, 100.0,
+                                          help="Invested on the first day of the test in the starting mix. "
+                                               "For My holdings, 0 means use what you hold today.")
+            monthly = n2.number_input("Added each time ($)", 0.0, 1e6, 100.0, 25.0,
+                                      help="New money per period, sent to whatever is furthest below the "
+                                           "strategy's target. This is the only way the mix gets steered.")
         with st.expander("Advanced settings"):
             a1, a2 = st.columns(2)
             cov = a1.selectbox("How risk is measured", list(COV_MODELS),
@@ -277,7 +333,7 @@ def research_tab() -> None:
             note += f" Left out (not enough history): {', '.join(skipped)}."
         st.caption(note + " Testing the mix you hold today has hindsight built in: you picked "
                    "these partly because of how they did.")
-    elif not methods or (src == "Tickers" and len(tickers) < 2):
+    elif src == "Pick tickers" and len(tickers) < 2:
         st.info("Enter at least two tickers.")
         return
     else:
@@ -294,7 +350,21 @@ def research_tab() -> None:
         return
 
     alpha = (("momentum", 1.0),)
-    rv = cached_research(prices, tuple(methods), cov, max_w, 252, rebalance, cost, alpha, fixed)
+    if never_sell:
+        if mine:
+            start_items = fixed[0][1]                         # your dollars by symbol
+            sv = start_value or float(sum(v for _, v in start_items))
+        else:
+            start_items = tuple((c, 1.0) for c in prices.columns)    # equal starting mix
+            sv = start_value or 1000.0
+        rv = cached_never_sell(prices, tuple(methods), cov, max_w, rebalance, cost, alpha, fixed,
+                               start_items, sv, monthly)
+        st.caption(f"**Never sell:** every strategy starts with {money(sv)} in "
+                   f"{'your current mix' if mine else 'an equal mix'} and adds {money(monthly)} each "
+                   f"{ {'M': 'month', 'Q': 'quarter', 'W': 'week'}[rebalance] }, buying whatever is furthest "
+                   "below its target. Returns are time-weighted, so contributions don't count as gains.")
+    else:
+        rv = cached_research(prices, tuple(methods), cov, max_w, 252, rebalance, cost, alpha, fixed)
     lines = [YOUR_MIX] * bool(fixed) + methods
 
     # --- headline tiles
@@ -311,12 +381,23 @@ def research_tab() -> None:
     # --- growth + drawdown
     left, right = st.columns(2)
     fig = go.Figure()
-    for m in lines:
-        fig.add_scatter(x=rv.equity.index, y=rv.equity[m], name=name(m), mode="lines",
-                        line=dict(width=3 if m == YOUR_MIX else 2, color=METHOD_COLOR[m]),
-                        hovertemplate=f"{name(m)}: %{{y:$.2f}}<extra></extra>")
-    fig.update_layout(title="What $1 grew to (log scale: equal % moves look equal)", hovermode="x unified")
-    chart(style(fig).update_yaxes(type="log", dtick=1, tickformat="$,.0f"), left)   # $1, $10, $100
+    if never_sell:
+        for m in lines:
+            fig.add_scatter(x=rv.value.index, y=rv.value[m], name=name(m), mode="lines",
+                            line=dict(width=3 if m == YOUR_MIX else 2, color=METHOD_COLOR[m]),
+                            hovertemplate=f"{name(m)}: %{{y:$,.0f}}<extra></extra>")
+        fig.add_scatter(x=rv.contributed.index, y=rv.contributed, name="Total put in", mode="lines",
+                        line=dict(width=2, color=NEUTRAL, dash="dash"),
+                        hovertemplate="Put in: %{y:$,.0f}<extra></extra>")
+        fig.update_layout(title="Account value, never selling (log scale)", hovermode="x unified")
+        chart(style(fig).update_yaxes(type="log", tickformat="$,.0f"), left)
+    else:
+        for m in lines:
+            fig.add_scatter(x=rv.equity.index, y=rv.equity[m], name=name(m), mode="lines",
+                            line=dict(width=3 if m == YOUR_MIX else 2, color=METHOD_COLOR[m]),
+                            hovertemplate=f"{name(m)}: %{{y:$.2f}}<extra></extra>")
+        fig.update_layout(title="What $1 grew to (log scale: equal % moves look equal)", hovermode="x unified")
+        chart(style(fig).update_yaxes(type="log", dtick=1, tickformat="$,.0f"), left)   # $1, $10, $100
 
     fig = go.Figure()
     for m in lines:
@@ -330,12 +411,28 @@ def research_tab() -> None:
     st.markdown("##### How each strategy did")
     table = rv.stats.rename(columns=STAT_NAME, index=name)
     table.index.name = "Strategy"
-    pct = [STAT_NAME[c] for c in ("CAGR", "Vol", "MaxDD", "VaR95", "CVaR95")]
-    st.dataframe(table.style.format({c: "{:.1%}" for c in pct} |
-                                    {c: "{:.2f}" for c in table.columns if c not in pct}),
+    pct = [STAT_NAME[c] for c in ("CAGR", "Vol", "MaxDD", "VaR95", "CVaR95", "Avg. drift")]
+    usd = [STAT_NAME["Final value"]]
+    st.dataframe(table.style.format({c: "{:.1%}" for c in pct if c in table.columns} |
+                                    {c: "${:,.0f}" for c in usd if c in table.columns} |
+                                    {c: "{:.2f}" for c in table.columns if c not in pct + usd}),
                  width="stretch",
                  column_config={c: st.column_config.Column(help=STAT_HELP.get(c)) for c in table.columns})
     st.caption("Hover a column name for what it means. Past results in a backtest don't predict future returns.")
+
+    tradeoff_chart(rv.stats, lines)
+    if never_sell and rv.drift is not None and not rv.drift.empty:
+        fig = go.Figure()
+        for m in lines:
+            d = rv.drift[m].dropna()
+            fig.add_scatter(x=d.index, y=d, name=name(m), mode="lines",
+                            line=dict(width=3 if m == YOUR_MIX else 2, color=METHOD_COLOR[m]),
+                            hovertemplate=f"{name(m)}: %{{y:.1%}} off target<extra></extra>")
+        fig.update_layout(title="How far the actual mix drifted from each target (biggest holding gap)",
+                          hovermode="x unified")
+        chart(style(fig, pct_y=True, height=300))
+        st.caption("Without selling, a holding that outruns the rest stays overweight until new money "
+                   "dilutes it. Rising lines mean contributions couldn't keep up.")
 
     if mine:
         diversify_section(snap)
@@ -513,7 +610,7 @@ def how_to_get_there(snap, pick: str, strategy_w: pd.Series) -> None:
 
 
 @st.cache_data(show_spinner="Testing diversifiers…", ttl=3600)
-def cached_diversify(holdings_items, cash, amount, start):
+def cached_diversify(holdings_items, cash, amount, start, lookback=756):
     from portfolio_engine.models import Instrument, Position, Snapshot
     pos = {}
     for sym, qty, price in holdings_items:
@@ -521,83 +618,105 @@ def cached_diversify(holdings_items, cash, amount, start):
         pos[inst.key] = Position(inst, qty, price)
     snap = Snapshot(cash=cash, positions=pos)
     prices, _ = V.fetch_holdings_prices([s for s, *_ in holdings_items] + list(V.DIVERSIFIERS), "SPY", start)
-    hr = V.holdings_risk(snap, prices, include_cash=False)     # compares invested mixes; cash is the money moved
-    return hr, V.diversification_view(hr, prices, amount)
+    hr = V.holdings_risk(snap, prices, include_cash=False, lookback=lookback)   # invested mixes; cash is the money moved
+    return hr, V.diversification_view(hr, prices, amount, lookback=lookback)
 
 
 def diversify_section(snap) -> None:
-    st.markdown("##### Diversify your holdings")
-    st.caption("Tests what adding one fund would have done to your risk over the last 3 years. "
-               "It's analysis of past data, not a recommendation, and I'm not a licensed advisor.")
-    amount = st.number_input("Dollars to add (defaults to your cash on file)", 0.0, 1e7,
+    st.markdown("##### Reduce exposure without giving up too much return")
+    st.caption("Tests what adding new money to one fund would have done to your market exposure, "
+               "return and volatility, using only buying. It's analysis of past data, not a "
+               "recommendation, and I'm not a licensed advisor.")
+    d1, d2, d3 = st.columns([1, 1, 2])
+    amount = d1.number_input("Dollars to add (defaults to your cash on file)", 0.0, 1e7,
                              float(round(snap.cash, 2)) or 500.0, 50.0)
+    years = d2.selectbox("Measure over", [3, 5, 10], index=0, format_func=lambda y: f"{y} years",
+                         key="div_years", help="Longer windows include more rate and market cycles; "
+                                               "funds or holdings with less history are left out.")
     if amount <= 0:
         return
     items = tuple(sorted((V._price_symbol(p.instrument), p.quantity, p.price)
                          for p in snap.positions.values() if p.instrument.asset_type.value == "STK"))
-    start = f"{pd.Timestamp.today().year - 4}-01-01"
+    start = f"{pd.Timestamp.today().year - years - 1}-01-01"
     try:
-        hr, dv = cached_diversify(items, snap.cash, amount, start)
+        hr, dv = cached_diversify(items, snap.cash, amount, start, 252 * years)
     except (DataError, ValueError) as e:
         st.error(str(e))
         return
-    cur, t = dv.current, hr.table.set_index("symbol")
-    top = cur["top_risk"]
-    with st.container(border=True):
-        st.markdown(
-            f"- **{top}** is **{t.loc[top, 'weight']:.0%} of your dollars but {cur['top_risk_share']:.0%} of "
-            f"your risk.**\n"
-            f"- Your risk is spread over the equivalent of **{cur['effective_bets']:.1f}** equally risky "
-            f"holdings (out of {len(t)}).\n"
-            f"- Beta **{cur['beta']:.2f}**: these holdings have amplified S&P 500 moves"
-            f"{'' if cur['beta'] > 1 else ' less than one-for-one'}.\n"
-            + (f"- Funds that barely moved with your mix (correlation under 0.2) cut volatility the "
-               f"most: {', '.join(dv.candidates.query('`corr to your mix` < 0.2')['symbol'].head(4))}."
-               if not dv.candidates.empty else ""))
-
     c = dv.candidates
     if c.empty:
         st.info("No candidate had enough history to test.")
         return
+    sort_opts = c.attrs["sort options"]
+    by = d3.selectbox("Rank funds by", list(sort_opts), index=1, format_func=sort_opts.get, key="div_sort")
+    asc = by != "return change"
+    c = c.sort_values(by, ascending=asc, na_position="last").reset_index(drop=True)
+
+    cur, t = dv.current, hr.table.set_index("symbol")
+    top = cur["top_risk"]
+    cheap = c.dropna(subset=["return cost per 0.1 beta"]).sort_values("return cost per 0.1 beta").head(3)
+    most = c.sort_values("beta change").head(3)
+    with st.container(border=True):
+        st.markdown(
+            f"- Your invested holdings: beta **{cur['beta']:.2f}**, yearly return **{cur['return']:.1%}**, "
+            f"volatility **{cur['vol']:.1%}** over the last {years} years. **{top}** is "
+            f"{t.loc[top, 'weight']:.0%} of the dollars but {cur['top_risk_share']:.0%} of the risk.\n"
+            f"- **Least return given up per exposure removed:** "
+            + ", ".join(f"{r.symbol} ({r['return cost per 0.1 beta']:.1%} a year per 0.10 of beta)"
+                        for _, r in cheap.iterrows()) + ".\n"
+            f"- **Most exposure removed:** "
+            + ", ".join(f"{r.symbol} (beta {r['beta change']:+.2f}, return {r['return change']:+.1%})"
+                        for _, r in most.iterrows()) + ".\n"
+            f"- Each fund is tested by adding {money(amount)} of new money, no selling.")
+
     left, right = st.columns([3, 2])
-    c_plot = c.iloc[::-1]                                     # best at the top of a horizontal bar chart
     fig = go.Figure()
-    fig.add_bar(y=c_plot["symbol"] + " · " + c_plot["what it is"], x=-c_plot["vol change"],
-                orientation="h", marker_color=SERIES[0], name="Volatility reduction",
-                text=[f"{-v:.1%}".replace("%", " pts") for v in c_plot["vol change"]], textposition="outside",
-                cliponaxis=False,
-                customdata=c_plot[["vol after", "beta after", "corr to your mix"]].values,
-                hovertemplate="%{y}<br>volatility %{customdata[0]:.1%} after (now " + f"{cur['vol']:.1%}" +
-                              ")<br>beta %{customdata[1]:.2f} · corr to your mix %{customdata[2]:.2f}"
-                              "<extra></extra>")
-    fig.update_layout(title=f"Adding {money(amount)} to one fund: how much annual volatility drops "
-                            f"(now {cur['vol']:.1%})", showlegend=False, bargap=0.3)
-    style(fig, height=max(360, 26 * len(c_plot) + 80))
-    fig.update_xaxes(showgrid=False, showticklabels=False,
-                     range=[0, max(1e-4, float(-c_plot["vol change"].min())) * 1.18])
-    fig.update_yaxes(showgrid=False, tickformat=None, nticks=len(c_plot) + 1, type="category")
+    fig.add_scatter(x=c["beta change"], y=c["return change"], mode="markers+text", text=c["symbol"],
+                    textposition="top center", textfont=dict(size=11),
+                    marker=dict(size=11, color=SERIES[0], line=dict(width=2, color=PAGE)),
+                    customdata=c[["what it is", "beta after", "return after", "fund's own return"]].values,
+                    hovertemplate="%{text} · %{customdata[0]}<br>beta %{x:+.3f} → %{customdata[1]:.2f}<br>"
+                                  "yearly return %{y:+.2%} → %{customdata[2]:.1%}<br>"
+                                  "fund on its own: %{customdata[3]:.1%} a year<extra></extra>",
+                    showlegend=False)
+    fig.add_vline(x=0, line=dict(color=NEUTRAL, width=1))
+    fig.add_hline(y=0, line=dict(color=NEUTRAL, width=1))
+    fig.update_layout(title=f"Adding {money(amount)}: change in market exposure vs. change in yearly return "
+                            "(left = less exposure, higher = more return)")
+    style(fig, pct_y=True, height=420)
+    fig.update_xaxes(title_text="Change in beta to SPY", tickformat="+.2f", showgrid=True)
+    fig.update_yaxes(tickformat="+.1%")
     chart(fig, left)
 
-    reb = dv.rebalanced
-    vols = reb.attrs["vol"]
-    names = {"current": f"Current ({vols['current']:.1%} vol)",
-             "risk_parity": f"Risk parity ({vols['risk_parity']:.1%})",
-             "min_var": f"Minimum variance ({vols['min_var']:.1%})"}
+    c_plot = c.sort_values("vol change", ascending=False)       # biggest drop at the top
     fig = go.Figure()
-    for i, col in enumerate(reb.columns):
-        fig.add_bar(x=reb.index, y=reb[col], name=names[col], marker_color=SERIES[i],
-                    hovertemplate=f"%{{x}}: %{{y:.1%}} ({names[col]})<extra></extra>")
-    fig.update_layout(title="Or reweight what you already own", barmode="group", bargap=0.3,
-                      bargroupgap=0.08)
-    chart(style(fig, pct_y=True, height=max(360, 26 * len(c_plot) + 80)), right)
-    right.caption("Risk parity gives each holding an equal share of risk. Getting there means selling "
-                  "some winners, which can trigger taxes. Adding new money to the underweights "
-                  "moves you toward it without selling.")
+    fig.add_bar(y=c_plot["symbol"], x=-c_plot["vol change"], orientation="h", marker_color=SERIES[0],
+                text=[f"{-v:.1%}".replace("%", " pts") for v in c_plot["vol change"]], textposition="outside",
+                cliponaxis=False, hovertemplate="%{y}: volatility −%{x:.1%}<extra></extra>", showlegend=False)
+    fig.update_layout(title=f"Volatility drop (now {cur['vol']:.1%})", bargap=0.3)
+    style(fig, height=420)
+    fig.update_xaxes(showgrid=False, showticklabels=False,
+                     range=[0, max(1e-4, float(-c_plot["vol change"].min())) * 1.25])
+    fig.update_yaxes(showgrid=False, tickformat=None, nticks=len(c_plot) + 1, type="category")
+    chart(fig, right)
 
-    fmt = {"corr to your mix": "{:.2f}", "vol after": "{:.1%}", "vol change": "{:+.1%}",
-           "beta after": "{:.2f}", "max drawdown after": "{:.1%}",
-           f"{top} risk share after": "{:.0%}", "effective bets after": "{:.1f}"}
-    st.dataframe(c.style.format(fmt), hide_index=True, width="stretch")
+    cols = ["symbol", "what it is", "fund's own return", "return change", "beta change",
+            "return cost per 0.1 beta", "vol change", "corr to your mix", "max drawdown after",
+            f"{top} risk share after", "effective bets after"]
+    fmt = {"fund's own return": "{:.1%}", "return change": "{:+.2%}", "beta change": "{:+.3f}",
+           "return cost per 0.1 beta": "{:.2%}", "vol change": "{:+.1%}", "corr to your mix": "{:.2f}",
+           "max drawdown after": "{:.1%}", f"{top} risk share after": "{:.0%}", "effective bets after": "{:.1f}"}
+    st.dataframe(c[cols].style.format(fmt, na_rep="—"), hide_index=True, width="stretch",
+                 column_config={
+                     "return cost per 0.1 beta": st.column_config.Column(
+                         help="Yearly return given up for each 0.10 of beta removed. Lower is better; "
+                              "negative means it added return while cutting exposure. Blank = it didn't "
+                              "reduce exposure."),
+                     "fund's own return": st.column_config.Column(
+                         help="The fund's yearly return over the same window, interest and dividends included."),
+                 })
+    st.caption(f"All measured over the same {years}-year window with interest and dividends included. "
+               "A fund's past return in one window says little about the next one.")
 
 
 # ---------------------------------------------------------------- account tab

@@ -95,6 +95,74 @@ def run_backtest(prices: pd.DataFrame, strategy: Strategy, *, name: str = "strat
                           performance_stats(r, turnover))
 
 
+# ------------------------------------------------------------ never-sell (buy-only) backtest
+
+@dataclass
+class BuyOnlyResult:
+    name: str
+    equity: pd.Series           # time-weighted growth of $1: performance with contributions stripped out
+    daily_returns: pd.Series
+    value: pd.Series            # account value in dollars, contributions included
+    contributed: pd.Series      # cumulative dollars put in
+    weights: pd.DataFrame       # actual holdings weights after each contribution
+    drift: pd.Series            # biggest gap between actual and target weight after each contribution
+    stats: dict = field(default_factory=dict)
+
+
+def run_buy_only(prices: pd.DataFrame, strategy: Strategy, *, start_weights: pd.Series,
+                 start_value: float, contribution: float, name: str = "strategy",
+                 lookback: int = 252, every: str = "M", cost_bps: float = 5.0) -> BuyOnlyResult:
+    """Never sell. Start from `start_weights` (e.g. what you hold today) worth `start_value`,
+    then at the end of every period add `contribution`, sent to the holdings furthest
+    below the strategy's target. Nothing is ever sold, so the mix only moves as fast as
+    new money (and market drift) allows.
+
+    The strategy sees only past prices at each contribution, same as run_backtest.
+    Performance is time-weighted (so contributions don't count as returns); the dollar
+    account value is reported separately."""
+    prices = prices.dropna(how="all")
+    rets = returns(prices).fillna(0.0)
+    dates = rets.index
+    cols = prices.columns
+    contrib_days = rebalance_dates(dates, every, lookback)
+    sw = start_weights.reindex(cols).fillna(0.0).clip(lower=0)
+    sw = sw / sw.sum() if sw.sum() > 0 else pd.Series(1 / len(cols), index=cols)
+    fee = cost_bps / 1e4
+
+    vals = None
+    put_in = 0.0
+    twr, value, contributed, wts, drift = {}, {}, {}, {}, {}
+    for i, dt in enumerate(dates):
+        if i < lookback:
+            continue
+        if vals is None:                                   # day one: buy the starting mix
+            vals = sw * start_value * (1 - fee)
+            put_in = start_value
+        else:
+            before = vals.sum()
+            vals = vals * (1 + rets.loc[dt])
+            twr[dt] = vals.sum() / before - 1 if before > 0 else 0.0
+        if dt in contrib_days and contribution > 0 and put_in > 0 and dt != dates[lookback]:
+            window = prices.loc[:dt].iloc[-(lookback + 1):]
+            target = strategy(window).reindex(cols).fillna(0.0).clip(lower=0)
+            target = target / target.sum() if target.sum() > 0 else sw
+            total = vals.sum() + contribution
+            gap = (target * total - vals).clip(lower=0)
+            # same rule as the live engine: each underweight gets a share in proportion to its gap
+            buy = gap * min(1.0, contribution / gap.sum()) if gap.sum() > 0 else target * 0
+            buy = buy + target * (contribution - buy.sum())     # any remainder follows the target
+            vals = vals + buy * (1 - fee)
+            put_in += contribution
+            w_now = vals / vals.sum()
+            wts[dt] = w_now
+            drift[dt] = float((w_now - target).abs().max())
+        value[dt] = float(vals.sum())
+        contributed[dt] = put_in
+    r = pd.Series(twr, dtype=float)
+    return BuyOnlyResult(name, (1 + r).cumprod(), r, pd.Series(value), pd.Series(contributed),
+                         pd.DataFrame(wts).T, pd.Series(drift, dtype=float), performance_stats(r))
+
+
 # ------------------------------------------------------------ ready-made strategies
 
 def make_strategy(method: str = "hrp", cov_model: str = "ledoit_wolf", max_weight: float = 1.0,

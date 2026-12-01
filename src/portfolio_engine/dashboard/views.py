@@ -17,7 +17,7 @@ from ..guardrails import HALT_FILE, GuardrailError, check_orders
 from ..ledger import Ledger
 from ..models import Snapshot
 from ..research import alpha as A
-from ..research.backtest import make_strategy, run_backtest
+from ..research.backtest import make_strategy, run_backtest, run_buy_only
 from ..research.data import returns
 from ..research.optimize import NEEDS_MU
 from ..research.risk import (COV_MODELS, historical_cvar, historical_var, max_drawdown,
@@ -33,6 +33,18 @@ class ResearchView:
     stats: pd.DataFrame             # method × metric
     weights: dict[str, pd.DataFrame]    # method -> rebalance date × ticker
     drawdown: pd.DataFrame          # date × method
+    value: pd.DataFrame | None = None        # never-sell only: account $ (contributions included)
+    contributed: pd.Series | None = None     # never-sell only: cumulative $ put in
+    drift: pd.DataFrame | None = None        # never-sell only: max |actual − target| weight
+
+
+def _add_beta(stats: dict, daily: pd.Series, prices: pd.DataFrame, benchmark: str = "SPY") -> None:
+    """Market exposure of a strategy's daily returns (beta to the benchmark), if it's in the data."""
+    if benchmark in prices.columns:
+        b = prices[benchmark].pct_change().reindex(daily.index)
+        ok = daily.notna() & b.notna()
+        if ok.sum() > 20 and b[ok].var() > 0:
+            stats["Beta"] = float(np.cov(daily[ok], b[ok])[0, 1] / b[ok].var())
 
 
 def research_view(prices: pd.DataFrame, methods: list[str], *, cov_model: str = "ledoit_wolf",
@@ -46,14 +58,44 @@ def research_view(prices: pd.DataFrame, methods: list[str], *, cov_model: str = 
         fw = w.reindex(prices.columns).fillna(0.0)
         res = run_backtest(prices, lambda window, fw=fw: fw / fw.sum(), name=name,
                            lookback=lookback, rebalance=rebalance, cost_bps=cost_bps)
+        _add_beta(res.stats, res.daily_returns, prices)
         eq[name], st[name], wt[name] = res.equity, res.stats, res.weights
     for m in methods:
         res = run_backtest(prices, make_strategy(m, cov_model=cov_model, max_weight=max_weight,
                                                  alpha_weights=alpha_weights),
                            name=m, lookback=lookback, rebalance=rebalance, cost_bps=cost_bps)
+        _add_beta(res.stats, res.daily_returns, prices)
         eq[m], st[m], wt[m] = res.equity, res.stats, res.weights
     equity = pd.DataFrame(eq)
     return ResearchView(equity, pd.DataFrame(st).T, wt, equity / equity.cummax() - 1)
+
+
+def never_sell_view(prices: pd.DataFrame, methods: list[str], *, start_weights: pd.Series,
+                    start_value: float, contribution: float, cov_model: str = "ledoit_wolf",
+                    max_weight: float = 1.0, lookback: int = 252, every: str = "M",
+                    cost_bps: float = 5.0, alpha_weights: dict[str, float] | None = None,
+                    fixed: dict[str, pd.Series] | None = None) -> ResearchView:
+    """Every strategy run your way: start from `start_weights`, never sell, and steer only
+    with `contribution` dollars each period. Same shape as research_view, plus dollars."""
+    eq, st, wt, val, dr = {}, {}, {}, {}, {}
+    contributed = None
+    strategies = {name: (lambda window, fw=w.reindex(prices.columns).fillna(0.0): fw / fw.sum())
+                  for name, w in (fixed or {}).items()}
+    strategies |= {m: make_strategy(m, cov_model=cov_model, max_weight=max_weight,
+                                    alpha_weights=alpha_weights) for m in methods}
+    for name, strat in strategies.items():
+        res = run_buy_only(prices, strat, start_weights=start_weights, start_value=start_value,
+                           contribution=contribution, name=name, lookback=lookback, every=every,
+                           cost_bps=cost_bps)
+        _add_beta(res.stats, res.daily_returns, prices)
+        res.stats["Final value"] = float(res.value.iloc[-1])
+        res.stats["Avg. drift"] = float(res.drift.mean()) if len(res.drift) else 0.0
+        eq[name], st[name], wt[name] = res.equity, res.stats, res.weights
+        val[name], dr[name] = res.value, res.drift
+        contributed = res.contributed
+    equity = pd.DataFrame(eq)
+    return ResearchView(equity, pd.DataFrame(st).T, wt, equity / equity.cummax() - 1,
+                        pd.DataFrame(val), contributed, pd.DataFrame(dr))
 
 
 def current_allocation(prices: pd.DataFrame, method: str, *, cov_model: str = "ledoit_wolf",
@@ -333,7 +375,8 @@ def _mix_stats(values: pd.Series, rets: pd.DataFrame, bench: pd.Series) -> dict:
     rc = risk_contributions(w, cov)
     port = r @ w
     beta = float(np.cov(port, bench)[0, 1] / bench.var())
-    return {"vol": portfolio_vol(w, cov), "beta": beta,
+    ret = float((1 + port).prod() ** (252 / len(port)) - 1) if len(port) else 0.0
+    return {"vol": portfolio_vol(w, cov), "beta": beta, "return": ret,
             "max_dd": max_drawdown((1 + port).cumprod()),
             "top_risk": rc.idxmax(), "top_risk_share": float(rc.max()),
             "effective_bets": effective_bets(rc)}
@@ -376,11 +419,20 @@ def diversification_view(hr: HoldingsRisk, prices: pd.DataFrame, amount: float,
         v = values.copy()
         v[sym] = amount
         st = _mix_stats(v, r, r[b])
+        # the candidate's window may be shorter than the holdings', so compare on the same days
+        base = _mix_stats(values, r, r[b])
+        d_beta = st["beta"] - base["beta"]
+        d_ret = st["return"] - base["return"]
         rows.append({
             "symbol": sym, "what it is": label,
             "corr to your mix": float(r[sym].corr(port.reindex(r.index))),
-            "vol after": st["vol"], "vol change": st["vol"] - current["vol"],
-            "beta after": st["beta"], "max drawdown after": st["max_dd"],
+            "fund's own return": float((1 + r[sym]).prod() ** (252 / len(r)) - 1),
+            "return after": st["return"], "return change": d_ret,
+            "beta after": st["beta"], "beta change": d_beta,
+            # how much yearly return each 0.10 of beta removed cost (negative = return went up)
+            "return cost per 0.1 beta": (-d_ret / -d_beta * 0.1) if d_beta < -1e-6 else np.nan,
+            "vol after": st["vol"], "vol change": st["vol"] - base["vol"],
+            "max drawdown after": st["max_dd"],
             f"{current['top_risk']} risk share after": float(
                 risk_contributions(v / v.sum(), COV_MODELS["sample"](r[v.index]))[current["top_risk"]]),
             "effective bets after": st["effective_bets"],
@@ -388,6 +440,12 @@ def diversification_view(hr: HoldingsRisk, prices: pd.DataFrame, amount: float,
     cand = pd.DataFrame(rows)
     if not cand.empty:
         cand = cand.sort_values("vol change").reset_index(drop=True)
+    cand.attrs["sort options"] = {
+        "beta change": "Removes the most market exposure",
+        "return cost per 0.1 beta": "Gives up the least return per exposure removed",
+        "vol change": "Lowers volatility the most",
+        "return change": "Adds the most return",
+    }
 
     # Same holdings, different weights: what a risk-balanced version of your own mix looks like.
     from ..research.optimize import OPTIMIZERS

@@ -98,3 +98,36 @@ def test_zero_volatility_simulation_is_exact():
     flat = pd.DataFrame({"X": 100.0}, index=idx)
     res = simulate(flat, pd.Series({"X": 1.0}), years=1, initial=0, monthly=100, n_paths=3, method="bootstrap")
     assert res.paths[:, -1] == pytest.approx(1200)
+
+
+# ------------------------------------------------------------------ never-sell backtest
+
+def test_buy_only_never_sells_and_counts_contributions():
+    from portfolio_engine.research.backtest import run_buy_only
+    from portfolio_engine.research.data import synthetic_prices
+    px = synthetic_prices(n_assets=3, n_days=252 * 3, seed=4)
+    target = pd.Series([0.2, 0.3, 0.5], index=px.columns)
+    start = pd.Series([0.8, 0.1, 0.1], index=px.columns)        # far from target
+    res = run_buy_only(px, lambda w: target, start_weights=start, start_value=1000,
+                       contribution=100, cost_bps=0)
+    months = len(res.weights)
+    assert res.contributed.iloc[-1] == pytest.approx(1000 + 100 * months)
+    # time-weighted equity ignores contributions: same as holding the drifting mix
+    assert res.equity.iloc[-1] < res.value.iloc[-1] / 1000
+    # the heavy first holding is never sold: its dollar value only changes with its own price
+    a, day0, last = px.columns[0], res.value.index[0], res.weights.index[-1]
+    held_a = (start[a] * 1000) * px[a][last] / px[a][day0]
+    assert res.weights.loc[last, a] * res.value[last] >= held_a - 1e-6
+    # steering with new money pulls the mix toward target over time
+    assert res.drift.iloc[-1] < res.drift.iloc[0]
+
+
+def test_never_sell_with_no_contributions_is_buy_and_hold():
+    from portfolio_engine.research.backtest import run_buy_only
+    from portfolio_engine.research.data import synthetic_prices
+    px = synthetic_prices(n_assets=2, n_days=252 * 2, seed=5)
+    start = pd.Series([0.5, 0.5], index=px.columns)
+    res = run_buy_only(px, lambda w: start, start_weights=start, start_value=1000,
+                       contribution=0, cost_bps=0)
+    growth = (px.iloc[-1] / px.loc[res.value.index[0]] * 500).sum()
+    assert res.value.iloc[-1] == pytest.approx(growth, rel=1e-9)
