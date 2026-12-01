@@ -281,6 +281,52 @@ def cmd_risk(args) -> int:
     return 0
 
 
+def cmd_contribute(args) -> int:
+    """Split a budget across your holdings file: dollars and shares per stock. Read-only."""
+    from datetime import date
+
+    from .brokers.manual import ManualBroker, yahoo_symbol
+    from .contribute import METHODS, plan_contribution, target_weights
+    from .dashboard.views import fetch_holdings_prices, holdings_symbols
+    from .research.data import DataError
+
+    b = ManualBroker(args.holdings or "holdings.yaml")
+    b.connect(readonly=True)
+    try:
+        snap = b.snapshot([])
+    finally:
+        b.disconnect()
+    returns = cfg_targets = None
+    try:
+        if args.method in ("risk_parity", "min_var"):
+            start = date(date.today().year - 4, 1, 1).isoformat()
+            px, _ = fetch_holdings_prices(holdings_symbols(snap), "SPY", start)
+            returns = px.pct_change().iloc[-756:]
+        if args.method == "targets":
+            cfg_targets = load_config(Path(args.config)).targets
+        weights, left_out = target_weights(snap, args.method, returns=returns, symbol_of=yahoo_symbol,
+                                           config_targets=cfg_targets)
+    except (DataError, ValueError) as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 2
+    plan = plan_contribution(snap, weights, args.budget, repeats=args.repeats, fractional=not args.whole)
+    print(f"${args.budget:,.2f} split by: {METHODS[args.method]}\n")
+    print(f"{'symbol':<8}{'dollars':>11}{'shares':>14}{'price':>12}")
+    for _, r in plan.orders.iterrows():
+        print(f"{r['symbol']:<8}{r['dollars']:>11,.2f}{r['shares']:>14.6f}{r['price']:>12,.2f}")
+    print(f"{'total':<8}{plan.invested:>11,.2f}" + (f"   (${plan.left_over:,.2f} left over)" if plan.left_over >= 0.01 else ""))
+    if left_out:
+        print(f"\n{', '.join(left_out)}: too little history for a risk-based split; keeps its current share.")
+    if args.repeats > 1:
+        col = f"after {args.repeats}"
+        print(f"\nRepeating this {args.repeats} times at today's prices:")
+        print(f"{'symbol':<8}{'now':>8}{'target':>8}{col:>10}{'added $':>11}")
+        for _, r in plan.after.iterrows():
+            print(f"{r['symbol']:<8}{r['weight now']:>8.1%}{r['target']:>8.1%}{r[col]:>10.1%}{r['dollars added']:>11,.2f}")
+    print("\nPlace these yourself as dollar orders. Nothing was sent anywhere.")
+    return 0
+
+
 def cmd_dashboard(args) -> int:
     """Local, view-only Streamlit dashboard bound to 127.0.0.1."""
     import subprocess
@@ -327,6 +373,13 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--benchmark", default="SPY")
     r.add_argument("--years", type=int, default=3, help="years of daily history to measure over")
 
+    c = sub.add_parser("contribute", help="split a budget across your holdings (dollars + shares)")
+    c.add_argument("budget", type=float)
+    c.add_argument("--method", default="current",
+                   choices=["current", "equal", "risk_parity", "min_var", "targets"])
+    c.add_argument("--repeats", type=int, default=1, help="show the mix after N contributions")
+    c.add_argument("--whole", action="store_true", help="whole shares only")
+
     sub.add_parser("halt", help="turn the kill switch on")
     sub.add_parser("resume", help="turn the kill switch off")
 
@@ -352,6 +405,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_dashboard(args)
         if args.cmd == "risk":
             return cmd_risk(args)
+        if args.cmd == "contribute":
+            return cmd_contribute(args)
         cfg = load_config(Path(args.config))
         if args.broker:
             cfg.broker.type = args.broker

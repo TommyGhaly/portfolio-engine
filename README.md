@@ -105,6 +105,18 @@ pe --broker manual run                     # same list; type DONE after placing 
 - Nothing contacts the brokerage. `pe order` is turned off in this mode.
 - The dashboard's Account tab has a **Manual (holdings file)** source.
 
+### Contribution planner
+
+How much of each holding to buy with a budget, as dollar amounts plus the shares they buy at the current price:
+
+```bash
+pe contribute 100                                  # keep today's mix
+pe contribute 100 --method risk_parity --repeats 12   # drift toward risk-balanced weights
+pe contribute 500 --whole                          # whole shares only
+```
+
+Methods: `current`, `equal`, `risk_parity`, `min_var`, `targets` (from config.yaml). Each contribution only **buys**, and it buys what's furthest below target, so repeating it moves the mix toward the target without selling. The dashboard's **Contribute** tab shows the same split. It also tests, over every starting month since 2012, how a lump sum compares with spreading the money out weekly, biweekly or monthly.
+
 ### Holdings risk
 
 Measures the risk of what you hold today, using the same `holdings.yaml`:

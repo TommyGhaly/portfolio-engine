@@ -704,6 +704,136 @@ def _risk_body(hf: str, bench: str, years: int) -> None:
             f"- **Correlation:** red cells move together (little diversification); blue cells offset.")
 
 
+def contribute_tab() -> None:
+    from portfolio_engine.brokers.manual import yahoo_symbol
+    from portfolio_engine.contribute import (DAYS_BETWEEN, FREQUENCIES, METHODS, plan_contribution,
+                                             schedule_test, target_weights)
+    try:
+        snap, _, asof = read_holdings()
+    except ConfigError as e:
+        st.info(str(e))
+        return
+    except Exception as e:
+        st.error(f"Could not price the holdings file: {e}")
+        return
+
+    with st.container(border=True):
+        c1, c2, c3, c4, c5 = st.columns([1, 1, 1, 1.6, 1])
+        budget = c1.number_input("Budget per contribution ($)", 1.0, 1e6, 100.0, 25.0)
+        freq = c2.selectbox("How often", list(FREQUENCIES), index=2, format_func=str.title)
+        n = c3.number_input("Number of contributions", 1, 520, 12, 1)
+        method = c4.selectbox("Split it by", list(METHODS), format_func=METHODS.get,
+                              help="Each contribution buys whatever is furthest below its target, "
+                                   "so the mix drifts toward the target without selling.")
+        whole = c5.toggle("Whole shares only", value=False,
+                          help="Off: fractional amounts, entered in Robinhood as dollar orders.")
+
+    returns, cfg_targets = None, None
+    if method in ("risk_parity", "min_var"):
+        start = f"{pd.Timestamp.today().year - 4}-01-01"
+        try:
+            px, _ = cached_holdings_prices(tuple(V.holdings_symbols(snap)), "SPY", start)
+            returns = px.pct_change().iloc[-756:]
+        except (DataError, ValueError) as e:
+            st.error(str(e))
+            return
+    if method == "targets":
+        try:
+            cfg_targets = load_config(Path("config.yaml")).targets
+        except ConfigError as e:
+            st.error(str(e))
+            return
+    try:
+        weights, left_out = target_weights(snap, method, returns=returns, symbol_of=yahoo_symbol,
+                                           config_targets=cfg_targets)
+    except ValueError as e:
+        st.error(str(e))
+        return
+    plan = plan_contribution(snap, weights, budget, repeats=int(n), fractional=not whole)
+
+    per_year = FREQUENCIES[freq]
+    end = pd.Timestamp.today() + pd.Timedelta(days=365 * n / per_year)
+    t1, t2, t3, t4 = st.columns(4)
+    tile(t1, f"Each {freq.removesuffix('ly') if freq != 'biweekly' else 'two weeks'}", money(plan.invested),
+         help=f"{money(plan.left_over)} left over from rounding" if plan.left_over >= 1 else None)
+    tile(t2, "Contributions", f"{int(n)} × {freq}")
+    tile(t3, "Total", money(budget * n))
+    tile(t4, "Done around", f"{end:%b %Y}")
+    asof_caption(asof)
+    if left_out:
+        st.caption(f"{', '.join(left_out)} has too little price history for a risk-based split, so it "
+                   f"keeps its current share.")
+
+    left, right = st.columns([2, 3])
+    with left.container(border=True):
+        st.markdown(f"##### Next contribution: {money(plan.invested)}")
+        if plan.orders.empty:
+            st.write("Nothing to buy: every holding is at or above its target. Try a larger budget.")
+        else:
+            st.dataframe(plan.orders.style.format({"dollars": "${:,.2f}", "shares": "{:.6f}",
+                                                   "price": "${:,.2f}"}),
+                         hide_index=True, width="stretch")
+            st.caption("In Robinhood, buy each as a dollar amount; the share count is what that buys "
+                       "at the current price. Holdings at or above target get nothing this time.")
+    a = plan.after
+    col_after = f"after {int(n)}"
+    fig = go.Figure()
+    for i, (col, label) in enumerate([("weight now", "Now"), ("target", "Target"),
+                                      (col_after, f"After {int(n)} contributions")]):
+        fig.add_bar(x=a["symbol"], y=a[col], name=label, marker_color=SERIES[i],
+                    hovertemplate=f"%{{x}} {label.lower()}: %{{y:.1%}}<extra></extra>")
+    fig.update_layout(title=f"Where your mix goes ({METHODS[method].lower()}, at today's prices)",
+                      barmode="group", bargap=0.3, bargroupgap=0.08)
+    chart(style(fig, pct_y=True, height=360), right)
+
+    # ---- frequency question, answered on history
+    st.markdown("##### Weekly, monthly, or all at once?")
+    st.caption("Tests every starting month since 2012 on your current mix (holdings with enough "
+               "history). Past data with hindsight built in, not a forecast or advice.")
+    d1, d2 = st.columns(2)
+    total = d1.number_input("Amount from savings to put in ($)", 100.0, 1e7, float(budget * n), 100.0)
+    months = d2.selectbox("Spread it over", [3, 6, 12], index=1, format_func=lambda m: f"{m} months")
+    try:
+        px, _ = holdings_research_prices(tuple(V.holdings_symbols(snap)), (), "2012-01-01")
+    except (DataError, ValueError) as e:
+        st.error(str(e))
+        return
+    vals = {V._price_symbol(p.instrument): p.value for p in snap.positions.values()}
+    w = pd.Series({k: v for k, v in vals.items() if k in px.columns})
+    port = px[w.index].pct_change().dropna() @ (w / w.sum())
+    try:
+        res = schedule_test(port, total, int(months))
+    except ValueError as e:
+        st.info(str(e))
+        return
+    r = res.set_index("schedule")
+    l, rgt = st.columns([3, 2])
+    fig = go.Figure()
+    fig.add_bar(x=r.index.str.title(), y=r["median gain $"], name="Typical (median) gain",
+                marker_color=SERIES[0], hovertemplate="%{x}: %{y:$,.0f} typical<extra></extra>")
+    fig.add_bar(x=r.index.str.title(), y=r["bad case (5th pct) $"], name="Bad case (5th percentile)",
+                marker_color=SERIES[1], hovertemplate="%{x}: %{y:$,.0f} in a bad stretch<extra></extra>")
+    fig.update_layout(title=f"{money(total)} put in over {months} months: gain at the end",
+                      barmode="group", bargap=0.3, bargroupgap=0.08)
+    fig.add_hline(y=0, line=dict(color=NEUTRAL, width=1))
+    chart(style(fig, money_y=True, height=340), l)
+    with rgt.container(border=True):
+        wk, mo = r.loc["weekly"], r.loc["monthly"]
+        st.markdown(
+            f"- **Weekly vs monthly:** typical difference **{money(abs(wk['median gain $'] - mo['median gain $']))}** "
+            f"on {money(total)}. Frequency barely matters.\n"
+            f"- **All at once vs spread out:** the lump sum ended ahead of monthly in "
+            f"**{mo['lump sum ahead']:.0%}** of {res.attrs['windows']} starting months, because markets "
+            f"rose more often than not.\n"
+            f"- **Spreading out** mainly lowers regret risk: if prices drop right after you start, "
+            f"most of your money buys in lower.\n"
+            f"- **Before any of this:** keep enough cash to cover expenses until your income starts, "
+            f"plus an emergency cushion. Invest only what you won't need soon.")
+    st.dataframe(res.style.format({"median gain $": "${:,.0f}", "bad case (5th pct) $": "${:,.0f}",
+                                   "lump sum ahead": lambda v: "" if v != v else f"{v:.0%}"}),
+                 hide_index=True, width="stretch")
+
+
 h1, h2, h3 = st.columns([5, 1, 1], vertical_alignment="bottom")
 h1.title("Portfolio Engine")
 h2.toggle("Live prices", value=True, key="live_on",
@@ -712,10 +842,12 @@ h3.selectbox("Refresh every", [15, 30, 60, 300], index=1, key="live_every",
              format_func=lambda s: f"{s}s" if s < 60 else f"{s // 60} min",
              disabled=not st.session_state.get("live_on", True))
 st.caption("Local and view-only. Runs on 127.0.0.1; there is no button that places orders.")
-tab_r, tab_k, tab_a = st.tabs(["Research", "Holdings risk", "Account"])
+tab_r, tab_k, tab_c, tab_a = st.tabs(["Research", "Holdings risk", "Contribute", "Account"])
 with tab_r:
     research_tab()
 with tab_k:
     risk_tab()
+with tab_c:
+    contribute_tab()
 with tab_a:
     account_tab()
