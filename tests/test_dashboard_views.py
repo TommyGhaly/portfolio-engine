@@ -96,6 +96,9 @@ def test_holdings_risk_math(prices):
     assert hr.stats["beta"] == pytest.approx((t["weight"] * t["beta to SPY"]).sum())
     assert hr.stats["cvar_1d"] >= hr.stats["var_1d"] > 0
     assert hr.stats["max drawdown"] <= 0
+    for k in ("sharpe", "sortino", "alpha", "tracking error", "info ratio", "benchmark sharpe"):
+        assert np.isfinite(hr.stats[k]), k
+    assert hr.stats["tracking error"] > 0
     assert hr.total_value == pytest.approx(hr.measured_value + 70)   # cash is inside "measured"
     cash = t.loc["Cash"]
     assert cash["value $"] == pytest.approx(100) and cash["annual vol"] == 0 and cash["risk share"] == 0

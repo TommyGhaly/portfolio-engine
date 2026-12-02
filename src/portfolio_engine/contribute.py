@@ -22,8 +22,12 @@ METHODS = {
     "equal": "Equal weight",
     "risk_parity": "Risk-balanced (risk parity)",
     "min_var": "Lowest volatility (min variance)",
+    "returns": "Best past returns",
+    "return_per_risk": "Best past return per unit of risk",
     "targets": "My config.yaml targets",
 }
+NEEDS_HISTORY = {"risk_parity", "min_var", "returns", "return_per_risk"}
+STAT_OF = {"returns": "return", "return_per_risk": "return_per_risk"}   # method -> stats column
 FREQUENCIES = {"weekly": 52, "biweekly": 26, "monthly": 12}
 DAYS_BETWEEN = {"weekly": 5, "biweekly": 10, "monthly": 21}       # trading days
 
@@ -46,20 +50,41 @@ def target_weights(snap: Snapshot, method: str, *, returns: pd.DataFrame | None 
     if method == "equal":
         return {k: 1 / len(held) for k in held}, []
 
-    from .research.optimize import OPTIMIZERS
-    from .research.risk import COV_MODELS
     if returns is None:
         raise ValueError(f"{method} needs price history")
     usable = {k: symbol_of(p.instrument) for k, p in held.items()
               if symbol_of(p.instrument) in returns.columns and returns[symbol_of(p.instrument)].notna().sum() >= 126}
     left_out = [p.instrument.symbol for k, p in held.items() if k not in usable]
     r = returns[list(usable.values())].dropna()
-    w = OPTIMIZERS[method](COV_MODELS["sample"](r))
+    w = _history_weights(method, r)
     # Holdings too new to measure keep today's share; the risk method splits the rest.
     total = sum(p.value for p in held.values())
     kept = {k: p.value / total for k, p in held.items() if k not in usable}
     rest = 1 - sum(kept.values())
     return {k: rest * float(w[s]) for k, s in usable.items()} | kept, left_out
+
+
+def past_return_stats(r: pd.DataFrame) -> pd.DataFrame:
+    """Annualized compound return, volatility and return / volatility per column of daily returns."""
+    years = len(r) / 252
+    ret = (1 + r).prod() ** (1 / years) - 1
+    vol = r.std() * np.sqrt(252)
+    return pd.DataFrame({"return": ret, "vol": vol, "return_per_risk": ret / vol})
+
+
+def _history_weights(method: str, r: pd.DataFrame) -> pd.Series:
+    """Weights by price symbol from daily returns `r` (no gaps)."""
+    if method in ("returns", "return_per_risk"):
+        # Tilt toward what did well: weight ∝ past return (or return / volatility).
+        # Holdings that lost money over the window get 0, so new money skips them.
+        score = past_return_stats(r)[STAT_OF[method]].clip(lower=0)
+        if score.sum() <= 0:
+            raise ValueError("No holding had a positive return over the window, "
+                             f"so there is nothing to tilt toward for '{METHODS[method]}'")
+        return score / score.sum()
+    from .research.optimize import OPTIMIZERS
+    from .research.risk import COV_MODELS
+    return OPTIMIZERS[method](COV_MODELS["sample"](r))
 
 
 @dataclass

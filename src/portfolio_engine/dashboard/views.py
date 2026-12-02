@@ -17,7 +17,7 @@ from ..guardrails import HALT_FILE, GuardrailError, check_orders
 from ..ledger import Ledger
 from ..models import Snapshot
 from ..research import alpha as A
-from ..research.backtest import make_strategy, run_backtest, run_buy_only
+from ..research.backtest import make_strategy, performance_stats, run_backtest, run_buy_only
 from ..research.data import returns
 from ..research.optimize import NEEDS_MU
 from ..research.risk import (COV_MODELS, historical_cvar, historical_var, max_drawdown,
@@ -26,6 +26,8 @@ from ..research.simulate import simulate
 
 
 # ------------------------------------------------------------------ research
+
+BENCHMARK = "SPY"       # beta, alpha, tracking error and info ratio are measured against this when present
 
 @dataclass
 class ResearchView:
@@ -38,15 +40,6 @@ class ResearchView:
     drift: pd.DataFrame | None = None        # never-sell only: max |actual − target| weight
 
 
-def _add_beta(stats: dict, daily: pd.Series, prices: pd.DataFrame, benchmark: str = "SPY") -> None:
-    """Market exposure of a strategy's daily returns (beta to the benchmark), if it's in the data."""
-    if benchmark in prices.columns:
-        b = prices[benchmark].pct_change().reindex(daily.index)
-        ok = daily.notna() & b.notna()
-        if ok.sum() > 20 and b[ok].var() > 0:
-            stats["Beta"] = float(np.cov(daily[ok], b[ok])[0, 1] / b[ok].var())
-
-
 def research_view(prices: pd.DataFrame, methods: list[str], *, cov_model: str = "ledoit_wolf",
                   max_weight: float = 1.0, lookback: int = 252, rebalance: str = "M",
                   cost_bps: float = 5.0, alpha_weights: dict[str, float] | None = None,
@@ -57,14 +50,14 @@ def research_view(prices: pd.DataFrame, methods: list[str], *, cov_model: str = 
     for name, w in (fixed or {}).items():
         fw = w.reindex(prices.columns).fillna(0.0)
         res = run_backtest(prices, lambda window, fw=fw: fw / fw.sum(), name=name,
-                           lookback=lookback, rebalance=rebalance, cost_bps=cost_bps)
-        _add_beta(res.stats, res.daily_returns, prices)
+                           lookback=lookback, rebalance=rebalance, cost_bps=cost_bps,
+                           benchmark=BENCHMARK)
         eq[name], st[name], wt[name] = res.equity, res.stats, res.weights
     for m in methods:
         res = run_backtest(prices, make_strategy(m, cov_model=cov_model, max_weight=max_weight,
                                                  alpha_weights=alpha_weights),
-                           name=m, lookback=lookback, rebalance=rebalance, cost_bps=cost_bps)
-        _add_beta(res.stats, res.daily_returns, prices)
+                           name=m, lookback=lookback, rebalance=rebalance, cost_bps=cost_bps,
+                           benchmark=BENCHMARK)
         eq[m], st[m], wt[m] = res.equity, res.stats, res.weights
     equity = pd.DataFrame(eq)
     return ResearchView(equity, pd.DataFrame(st).T, wt, equity / equity.cummax() - 1)
@@ -86,8 +79,7 @@ def never_sell_view(prices: pd.DataFrame, methods: list[str], *, start_weights: 
     for name, strat in strategies.items():
         res = run_buy_only(prices, strat, start_weights=start_weights, start_value=start_value,
                            contribution=contribution, name=name, lookback=lookback, every=every,
-                           cost_bps=cost_bps)
-        _add_beta(res.stats, res.daily_returns, prices)
+                           cost_bps=cost_bps, benchmark=BENCHMARK)
         res.stats["Final value"] = float(res.value.iloc[-1])
         res.stats["Avg. drift"] = float(res.drift.mean()) if len(res.drift) else 0.0
         eq[name], st[name], wt[name] = res.equity, res.stats, res.weights
@@ -128,15 +120,19 @@ def signal_quality(prices: pd.DataFrame, horizon: int = 21, window: int = 63,
                    step: int = 5) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Rolling information coefficient per signal, and a summary table.
 
-    Sampled every `step` days to keep it fast; IC needs at least 3 assets."""
+    Sampled every `step` days to keep it fast; IC needs at least 3 assets. The summary
+    has mean IC, IC IR, an overlap-adjusted t-stat, the hit rate, and the info ratio the
+    fundamental law (IC × √breadth) would allow if you traded the signal every `horizon` days."""
     sampled = prices.iloc[::step]
+    h = max(1, horizon // step)
     roll, summ = {}, {}
     for name, fn in A.SIGNALS.items():
         sig = fn(prices).reindex(sampled.index)
-        ic = A.information_coefficient(sig, prices.reindex(sampled.index).ffill(),
-                                       horizon=max(1, horizon // step))
+        ic = A.information_coefficient(sig, prices.reindex(sampled.index).ffill(), horizon=h)
         roll[name] = ic.rolling(max(2, window // step)).mean()
-        summ[name] = A.ic_summary(ic)
+        summ[name] = A.ic_summary(ic, overlap=h)
+        summ[name]["implied_ir"] = A.fundamental_law_ir(summ[name]["mean_ic"], prices.shape[1],
+                                                        252 / horizon)
     return pd.DataFrame(roll), pd.DataFrame(summ).T
 
 
@@ -297,7 +293,17 @@ def holdings_risk(snap: Snapshot, prices: pd.DataFrame, *, benchmark: str = "SPY
     }).sort_values(["risk share", "value $"], ascending=False)
     table.index.name = "symbol"
 
+    perf, bperf = performance_stats(port, benchmark=b), performance_stats(b)
     stats = {
+        "annual return": perf.get("CAGR", np.nan),
+        "sharpe": perf.get("Sharpe", np.nan),       # risk-free rate taken as 0
+        "sortino": perf.get("Sortino", np.nan),
+        "benchmark return": bperf.get("CAGR", np.nan),
+        "benchmark sharpe": bperf.get("Sharpe", np.nan),
+        "alpha": perf.get("Alpha", np.nan),
+        "active return": perf.get("Active return", np.nan),
+        "tracking error": perf.get("Tracking error", np.nan),
+        "info ratio": perf.get("Info ratio", np.nan),
         "annual vol": vol,
         "beta": beta,
         "benchmark vol": float(np.sqrt(var_b)),
@@ -376,7 +382,9 @@ def _mix_stats(values: pd.Series, rets: pd.DataFrame, bench: pd.Series) -> dict:
     port = r @ w
     beta = float(np.cov(port, bench)[0, 1] / bench.var())
     ret = float((1 + port).prod() ** (252 / len(port)) - 1) if len(port) else 0.0
+    sd = float(port.std())
     return {"vol": portfolio_vol(w, cov), "beta": beta, "return": ret,
+            "sharpe": float(port.mean() / sd * np.sqrt(252)) if sd > 0 else np.nan,
             "max_dd": max_drawdown((1 + port).cumprod()),
             "top_risk": rc.idxmax(), "top_risk_share": float(rc.max()),
             "effective_bets": effective_bets(rc)}
@@ -432,6 +440,7 @@ def diversification_view(hr: HoldingsRisk, prices: pd.DataFrame, amount: float,
             # how much yearly return each 0.10 of beta removed cost (negative = return went up)
             "return cost per 0.1 beta": (-d_ret / -d_beta * 0.1) if d_beta < -1e-6 else np.nan,
             "vol after": st["vol"], "vol change": st["vol"] - base["vol"],
+            "sharpe after": st["sharpe"], "sharpe change": st["sharpe"] - base["sharpe"],
             "max drawdown after": st["max_dd"],
             f"{current['top_risk']} risk share after": float(
                 risk_contributions(v / v.sum(), COV_MODELS["sample"](r[v.index]))[current["top_risk"]]),
@@ -444,6 +453,7 @@ def diversification_view(hr: HoldingsRisk, prices: pd.DataFrame, amount: float,
         "beta change": "Removes the most market exposure",
         "return cost per 0.1 beta": "Gives up the least return per exposure removed",
         "vol change": "Lowers volatility the most",
+        "sharpe change": "Improves return per risk (Sharpe) the most",
         "return change": "Adds the most return",
     }
 
@@ -478,12 +488,9 @@ def exposure_tickers(snap: Snapshot) -> list[str]:
     return list(dict.fromkeys(holdings_symbols(snap) + F.factor_tickers() + list(F.SECTORS)))
 
 
-def exposure_view(snap: Snapshot, prices: pd.DataFrame, *, lookback: int = 756,
-                  include_cash: bool = True) -> ExposureView:
-    """Factor loadings and sector look-alike for today's holdings, weights held fixed.
-    With `include_cash`, cash is a zero-return holding, so every loading is scaled by
-    the invested share (the whole account's exposure)."""
-    from ..research import factors as F
+def _measured(snap: Snapshot, prices: pd.DataFrame, lookback: int, include_cash: bool):
+    """Prices and returns on SPY's trading days, dollar value per measurable holding, the
+    invested share of the account (1.0 when cash isn't counted), and what was left out."""
     px = prices.loc[prices["SPY"].notna()].ffill().iloc[-(lookback + 1):]
     r = px.pct_change().iloc[1:]
     vals = {}
@@ -491,12 +498,23 @@ def exposure_view(snap: Snapshot, prices: pd.DataFrame, *, lookback: int = 756,
         if p.value > 0:
             vals[_price_symbol(p.instrument)] = vals.get(_price_symbol(p.instrument), 0) + p.value
     held = [s for s in vals if s in r.columns and r[s].notna().sum() >= MIN_HISTORY]
-    excluded = [s for s in vals if s not in held]
     if not held:
         raise ValueError("none of the holdings has enough price history to measure")
     w = pd.Series({s: vals[s] for s in held})
     invested = float(w.sum())
     share = invested / (invested + snap.cash) if include_cash and snap.cash > 0 else 1.0
+    return px, r, w, share, [s for s in vals if s not in held]
+
+
+def exposure_view(snap: Snapshot, prices: pd.DataFrame, *, lookback: int = 756,
+                  include_cash: bool = True) -> ExposureView:
+    """Factor loadings and sector look-alike for today's holdings, weights held fixed.
+    With `include_cash`, cash is a zero-return holding, so every loading is scaled by
+    the invested share (the whole account's exposure)."""
+    from ..research import factors as F
+    px, r, w, share, excluded = _measured(snap, prices, lookback, include_cash)
+    invested = float(w.sum())
+    held = list(w.index)
     rets = r[held].dropna()
     port = (rets @ (w / invested)) * share
     fx = F.factor_returns(px).reindex(rets.index).dropna()
@@ -504,3 +522,39 @@ def exposure_view(snap: Snapshot, prices: pd.DataFrame, *, lookback: int = 756,
     sectors = [c for c in F.SECTORS if c in r.columns and r[c].notna().sum() >= MIN_HISTORY]
     sw, r2 = F.style_analysis(port / share, r[sectors].dropna())      # look-alike of what's invested
     return ExposureView(fe, sw, r2, held, excluded, share, rets.index[0], rets.index[-1])
+
+
+# ------------------------------------------------------------------ sector stress
+
+@dataclass
+class StressView:
+    rets: pd.DataFrame              # daily returns of the measured holdings
+    weights: pd.Series              # share of `value` in each holding (sums to the invested share)
+    value: float                    # dollars the weights apply to (holdings, plus cash if counted)
+    sectors: pd.DataFrame           # daily returns of the sector funds with enough history
+    market: pd.Series               # SPY daily returns
+    sensitivity: pd.DataFrame       # research.stress.sensitivity
+    specific: pd.DataFrame          # research.stress.specific_risk
+    excluded: list[str]
+    invested_share: float
+    start: pd.Timestamp
+    end: pd.Timestamp
+
+
+def stress_view(snap: Snapshot, prices: pd.DataFrame, *, lookback: int = 756,
+                include_cash: bool = True) -> StressView:
+    """Everything the stress tab needs that doesn't depend on the chosen scenario. Uses the
+    same prices as the exposure tab (holdings + factor ETFs + sector funds)."""
+    from ..research import factors as F
+    from ..research import stress as S
+    _, r, w, share, excluded = _measured(snap, prices, lookback, include_cash)
+    invested = float(w.sum())
+    rets = r[list(w.index)].dropna()
+    secs = [c for c in F.SECTORS if c in r.columns and r[c].notna().sum() >= MIN_HISTORY]
+    sectors = r[secs].reindex(rets.index)
+    market = r["SPY"].reindex(rets.index)
+    weights = w / invested * share
+    port = rets @ weights
+    return StressView(rets, weights, invested / share, sectors, market,
+                      S.sensitivity(port, sectors, market), S.specific_risk(rets, sectors, market),
+                      excluded, share, rets.index[0], rets.index[-1])

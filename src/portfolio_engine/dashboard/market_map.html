@@ -1,0 +1,249 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  :root { --page: __PAGE__; --ink: __INK__; --muted: __MUTED__; }
+  html, body { margin: 0; padding: 0; background: transparent; }
+  body { font-family: ui-rounded, "SF Pro Rounded", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+         color: var(--ink); -webkit-font-smoothing: antialiased; overflow: hidden; }
+  #wrap { position: relative; height: __HEIGHT__px; border-radius: 28px; overflow: hidden;
+          background: var(--page); }
+  #crumbs { position: absolute; left: 12px; top: 10px; z-index: 5; display: flex; gap: 6px; align-items: center;
+            transition: opacity .35s ease; }
+  .crumb { border: 0; border-radius: 999px; padding: 7px 14px; font: inherit; font-size: 13px; font-weight: 700;
+           background: rgba(127,127,127,.16); color: var(--ink); cursor: pointer;
+           backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+           transition: background .2s ease, transform .2s ease; }
+  .crumb:hover { background: rgba(127,127,127,.28); transform: translateY(-1px); }
+  .crumb.here { cursor: default; background: rgba(127,127,127,.10); }
+  .crumb.here:hover { transform: none; }
+  #stage { position: absolute; inset: 0; }
+  .tile { position: absolute; box-sizing: border-box; display: flex; flex-direction: column;
+          align-items: center; justify-content: center; text-align: center; overflow: hidden;
+          cursor: default; user-select: none;
+          box-shadow: inset 0 1px 0 rgba(255,255,255,.22), 0 1px 2px rgba(0,0,0,.06);
+          transition: left .55s cubic-bezier(.22,.8,.24,1), top .55s cubic-bezier(.22,.8,.24,1),
+                      width .55s cubic-bezier(.22,.8,.24,1), height .55s cubic-bezier(.22,.8,.24,1),
+                      opacity .4s ease, background .8s ease, transform .25s ease, filter .25s ease,
+                      border-radius .55s ease, box-shadow .8s ease; }
+  .tile.clickable { cursor: pointer; }
+  .tile:hover { transform: scale(1.012); filter: brightness(1.06) saturate(1.05); z-index: 2; }
+  .tile b { display: block; font-weight: 800; letter-spacing: .1px; white-space: nowrap;
+            overflow: hidden; text-overflow: ellipsis; max-width: 92%; }
+  .tile span { display: block; font-weight: 700; opacity: .92; white-space: nowrap; }
+  .fade { opacity: 0 !important; }
+  #tip { position: absolute; z-index: 10; pointer-events: none; padding: 9px 12px; border-radius: 14px;
+         background: rgba(30,30,28,.88); color: #fff; font-size: 12.5px; line-height: 1.35; max-width: 260px;
+         opacity: 0; transform: translateY(4px); transition: opacity .15s ease, transform .15s ease;
+         box-shadow: 0 8px 24px rgba(0,0,0,.18); }
+  #tip.on { opacity: 1; transform: none; }
+  #tip b { font-weight: 800; }
+  #hint { position: absolute; right: 14px; top: 16px; font-size: 12px; color: var(--muted); z-index: 4;
+          transition: opacity .35s ease; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="crumbs"></div>
+  <div id="hint"></div>
+  <div id="stage"></div>
+  <div id="tip"></div>
+</div>
+<script>
+const DATA = __DATA__;
+const GAP = 4, TOP = 52, PAD = 8;               // thin seams; room for the breadcrumb on top
+const wrap = document.getElementById("wrap"), stage = document.getElementById("stage");
+const tip = document.getElementById("tip"), crumbs = document.getElementById("crumbs");
+const hint = document.getElementById("hint");
+
+// ---------- color: same shading as the rest of the dashboard, with a soft gradient
+function hex(c) { c = c.replace("#", ""); return [0, 2, 4].map(i => parseInt(c.substr(i, 2), 16)); }
+function mixRGB(a, b, t) { return a.map((x, i) => Math.round(x + (b[i] - x) * t)); }
+function rgb(a) { return `rgb(${a[0]},${a[1]},${a[2]})`; }
+// Each direction gets a pair of neighbouring hues, so a tile's gradient shifts slightly in hue
+// (green: mint -> emerald, red: coral -> rose) instead of just getting darker.
+const HUES = {
+  up:   [hex(DATA.dark ? "#3ee8a0" : "#4fd68a"), hex(DATA.dark ? "#1fb36b" : "#0f9a52")],
+  down: [hex(DATA.dark ? "#ff8a6b" : "#ff7f66"), hex(DATA.dark ? "#e0405f" : "#d8314f")],
+};
+function shade(ret) {
+  const base = hex(DATA.neutral);
+  if (ret === null || isNaN(ret)) return { bg: `linear-gradient(150deg, ${rgb(base)}, ${rgb(base)})`,
+                                           fg: DATA.ink, mix: 0, glow: "transparent" };
+  const t = Math.min(1, Math.abs(ret) / DATA.lim), m = 0.25 + 0.75 * t;
+  const [light, deep] = HUES[ret >= 0 ? "up" : "down"];
+  const a = mixRGB(base, light, Math.max(0.18, m - 0.12)), b = mixRGB(base, deep, m);
+  return { bg: `linear-gradient(150deg, ${rgb(a)} 0%, ${rgb(b)} 90%)`, fg: m > 0.5 ? "#fff" : DATA.ink, mix: m,
+           glow: `rgba(${b[0]},${b[1]},${b[2]},${(0.18 + 0.32 * t).toFixed(2)})` };
+}
+function pct(r) { return (r === null || isNaN(r)) ? "" : (r >= 0 ? "+" : "") + (r * 100).toFixed(2) + "%"; }
+
+// ---------- squarified treemap (Bruls, Huizing & van Wijk) — keeps rectangles close to square
+function squarify(items, x, y, w, h) {
+  const total = items.reduce((s, d) => s + d.value, 0);
+  if (total <= 0 || w <= 0 || h <= 0) return [];
+  const scale = (w * h) / total;
+  const nodes = items.map(d => ({ d, area: d.value * scale })).sort((a, b) => b.area - a.area);
+  const out = [];
+  let row = [], rx = x, ry = y, rw = w, rh = h;
+  const worst = (r, side) => {
+    const s = r.reduce((a, n) => a + n.area, 0), mx = Math.max(...r.map(n => n.area)), mn = Math.min(...r.map(n => n.area));
+    return Math.max((side * side * mx) / (s * s), (s * s) / (side * side * mn));
+  };
+  const layout = (r) => {
+    const s = r.reduce((a, n) => a + n.area, 0);
+    if (rw >= rh) {                      // lay the row down the left side
+      const cw = s / rh; let cy = ry;
+      r.forEach(n => { const ch = n.area / cw; out.push({ ...n, x: rx, y: cy, w: cw, h: ch }); cy += ch; });
+      rx += cw; rw -= cw;
+    } else {                             // lay the row across the top
+      const ch = s / rw; let cx = rx;
+      r.forEach(n => { const cw = n.area / ch; out.push({ ...n, x: cx, y: ry, w: cw, h: ch }); cx += cw; });
+      ry += ch; rh -= ch;
+    }
+  };
+  nodes.forEach(n => {
+    const side = Math.min(rw, rh);
+    if (!row.length || worst(row.concat([n]), side) <= worst(row, side)) row.push(n);
+    else { layout(row); row = [n]; }
+  });
+  if (row.length) layout(row);
+  return out;
+}
+
+// ---------- tiles
+const tiles = new Map();                          // id -> element, kept so moves animate
+let level = null;                                 // null = all sectors, else sector id
+const prev = (() => { try { return JSON.parse(sessionStorage.getItem("pe-map-colors") || "{}"); } catch (e) { return {}; } })();
+const now = {};
+
+function place(el, r, round) {
+  el.style.left = (r.x + GAP / 2) + "px"; el.style.top = (r.y + GAP / 2) + "px";
+  el.style.width = Math.max(0, r.w - GAP) + "px"; el.style.height = Math.max(0, r.h - GAP) + "px";
+  const rad = Math.max(6, Math.min(round, (r.w - GAP) / 3.2, (r.h - GAP) / 3.2));
+  el.style.borderRadius = rad + "px";
+}
+
+function label(el, d, r) {
+  const w = r.w - GAP, h = r.h - GAP;
+  const big = Math.min(28, Math.max(11, Math.sqrt(w * h) / 9));
+  el.innerHTML = "";
+  if (w < 34 || h < 22) return;                    // too small: color only, details on hover
+  const fits = (txt) => txt.length * big * 0.58 < w * 0.9;
+  const b = document.createElement("b");
+  b.textContent = (!fits(d.label) && d.short) ? d.short : d.label;
+  b.style.fontSize = big + "px"; el.appendChild(b);
+  if (h > big * 2.1 && w > 44) {
+    const s = document.createElement("span"); s.textContent = pct(d.ret);
+    s.style.fontSize = Math.max(10, big * 0.72) + "px"; el.appendChild(s);
+  }
+}
+
+function tileFor(d) {
+  let el = tiles.get(d.id);
+  const c = shade(d.ret);
+  now[d.id] = c.bg;
+  if (!el) {
+    el = document.createElement("div"); el.className = "tile fade";
+    // start from the last refresh's color so price changes ease in instead of snapping
+    el.style.background = prev[d.id] || c.bg;
+    stage.appendChild(el); tiles.set(d.id, el);
+    el.addEventListener("mousemove", e => showTip(e, el._d));
+    el.addEventListener("mouseleave", () => tip.classList.remove("on"));
+    el.addEventListener("click", () => { if (el._d.children) open(el._d.id); });
+  }
+  el._d = d; el.style.color = c.fg;
+  el.style.boxShadow = `inset 0 1px 0 rgba(255,255,255,.28), 0 6px 18px -6px ${c.glow}`;
+  el.classList.toggle("clickable", !!d.children);
+  requestAnimationFrame(() => { el.style.background = c.bg; });
+  return el;
+}
+
+function showTip(e, d) {
+  tip.innerHTML = "";
+  const b = document.createElement("b"); b.textContent = d.name || d.label; tip.appendChild(b);
+  (d.tip || []).forEach(line => { const div = document.createElement("div"); div.textContent = line; tip.appendChild(div); });
+  const box = wrap.getBoundingClientRect();
+  let x = e.clientX - box.left + 14, y = e.clientY - box.top + 14;
+  tip.classList.add("on");
+  const tw = tip.offsetWidth, th = tip.offsetHeight;
+  if (x + tw > box.width - 8) x = e.clientX - box.left - tw - 14;
+  if (y + th > box.height - 8) y = e.clientY - box.top - th - 14;
+  tip.style.left = x + "px"; tip.style.top = y + "px";
+}
+
+function tint() {
+  const r = DATA.spx, up = r === null || isNaN(r) || r >= 0;
+  const c = hex(up ? (DATA.dark ? "#1fb36b" : "#4fd68a") : (DATA.dark ? "#e0405f" : "#ff7f66"));
+  const k = Math.min(1, Math.abs(r || 0) / DATA.lim);
+  wrap.style.background = `radial-gradient(120% 90% at 30% 0%, rgba(${c[0]},${c[1]},${c[2]},${(0.10 + 0.12 * k).toFixed(2)}), transparent 70%), var(--page)`;
+}
+
+function area() { return { x: PAD, y: TOP, w: wrap.clientWidth - 2 * PAD, h: wrap.clientHeight - TOP - PAD }; }
+
+function render(animateFrom) {
+  const a = area();
+  const sector = level ? DATA.sectors.find(s => s.id === level) : null;
+  const items = sector ? sector.children : DATA.sectors;
+  const rects = squarify(items.map(d => ({ ...d, value: d.weight })), a.x, a.y, a.w, a.h);
+  const keep = new Set(rects.map(r => r.d.id));
+
+  // tiles that leave this view fade out (and, when opening a sector, grow with it)
+  tiles.forEach((el, id) => {
+    if (keep.has(id)) return;
+    if (animateFrom && id === animateFrom) place(el, a, 26);
+    el.classList.add("fade"); el.style.pointerEvents = "none";
+    setTimeout(() => { if (el.classList.contains("fade")) { el.remove(); tiles.delete(id); } }, 600);
+  });
+
+  rects.forEach((r, i) => {
+    const existed = tiles.has(r.d.id);
+    const el = tileFor(r.d);
+    el.style.pointerEvents = "";
+    if (!existed && animateFrom) {
+      // new tiles begin inside the tile they came from, then glide to their spot
+      const from = tiles.get(animateFrom);
+      const src = from ? { x: from.offsetLeft, y: from.offsetTop, w: from.offsetWidth, h: from.offsetHeight } : a;
+      place(el, { x: src.x + src.w / 2 - 10, y: src.y + src.h / 2 - 10, w: 20, h: 20 }, 10);
+      void el.offsetWidth;
+    }
+    setTimeout(() => {
+      place(el, r, sector ? 16 : 22);
+      label(el, r.d, r);
+      el.classList.remove("fade");
+    }, existed ? 0 : 30 + Math.min(i, 30) * 6);
+  });
+
+  // breadcrumb
+  crumbs.innerHTML = "";
+  const root = document.createElement("button");
+  root.className = "crumb" + (sector ? "" : " here");
+  root.textContent = (sector ? "← " : "") + "S&P 500 " + pct(DATA.spx);
+  if (sector) root.onclick = back;
+  crumbs.appendChild(root);
+  if (sector) {
+    const here = document.createElement("button"); here.className = "crumb here";
+    here.textContent = sector.label + " " + pct(sector.ret); crumbs.appendChild(here);
+  }
+  hint.textContent = sector ? `${sector.children.length} companies · hover for details`
+                            : "Click a sector to break it down";
+  try { sessionStorage.setItem("pe-map-level", level || ""); sessionStorage.setItem("pe-map-colors", JSON.stringify(now)); } catch (e) {}
+}
+
+function open(id) { const from = id; level = id; tip.classList.remove("on"); render(from); }
+function back() {
+  const was = level; level = null; tip.classList.remove("on");
+  // the sector we leave shrinks back into place while the others fade in
+  tiles.forEach((el, id) => { if (id !== was) { el.classList.add("fade"); } });
+  render(null);
+}
+
+// keep the zoom level across live refreshes
+try { const saved = sessionStorage.getItem("pe-map-level"); if (saved && DATA.sectors.some(s => s.id === saved)) level = saved; } catch (e) {}
+tint();
+render(null);
+let rt; window.addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(() => render(null), 120); });
+</script>
+</body>
+</html>

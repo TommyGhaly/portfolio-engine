@@ -66,13 +66,30 @@ def information_coefficient(signal: pd.DataFrame, prices: pd.DataFrame, horizon:
     return pd.Series(ic, dtype=float)
 
 
-def ic_summary(ic: pd.Series) -> dict[str, float]:
+def ic_summary(ic: pd.Series, overlap: int = 1) -> dict[str, float]:
+    """Mean IC, IC IR (mean / std: how steady the IC is), hit rate and a t-stat.
+
+    `overlap` is how many consecutive IC readings share the same forward days (e.g.
+    weekly readings of a 4-week-ahead return overlap 4x). Overlapping readings aren't
+    independent, so the t-stat uses n / overlap observations instead of n."""
     ic = ic.dropna()
     if ic.empty:
-        return {"mean_ic": float("nan"), "ic_ir": float("nan"), "hit_rate": float("nan"), "n": 0}
+        return {"mean_ic": float("nan"), "ic_ir": float("nan"), "t_stat": float("nan"),
+                "hit_rate": float("nan"), "n": 0}
     sd = ic.std()
-    return {"mean_ic": float(ic.mean()), "ic_ir": float(ic.mean() / sd) if sd else float("nan"),
+    ic_ir = float(ic.mean() / sd) if sd else float("nan")
+    return {"mean_ic": float(ic.mean()), "ic_ir": ic_ir,
+            "t_stat": ic_ir * float(np.sqrt(len(ic) / max(1, overlap))),
             "hit_rate": float((ic > 0).mean()), "n": int(len(ic))}
+
+
+def fundamental_law_ir(ic: float, n_assets: int, bets_per_year: float) -> float:
+    """Grinold's fundamental law of active management: IR ≈ IC × √breadth.
+
+    Breadth = independent bets per year = assets × rebalances per year. It's an upper
+    bound: it assumes the bets are independent and the portfolio can act on every one
+    (no long-only cap, no costs), so real IRs come in lower."""
+    return float(ic * np.sqrt(max(0, n_assets) * max(0.0, bets_per_year)))
 
 
 def expected_returns_from_alpha(alpha_row: pd.Series, vol: pd.Series, ic: float = 0.05) -> pd.Series:

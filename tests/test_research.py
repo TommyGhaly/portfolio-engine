@@ -131,3 +131,44 @@ def test_never_sell_with_no_contributions_is_buy_and_hold():
                        contribution=0, cost_bps=0)
     growth = (px.iloc[-1] / px.loc[res.value.index[0]] * 500).sum()
     assert res.value.iloc[-1] == pytest.approx(growth, rel=1e-9)
+
+
+# ------------------------------------------------------------ Sharpe / IR / IC metrics
+
+def test_relative_stats_recover_known_beta_alpha_and_ir():
+    from portfolio_engine.research.backtest import relative_stats
+    rng = np.random.default_rng(7)
+    idx = pd.bdate_range("2020-01-01", periods=252 * 4)
+    b = pd.Series(rng.normal(0.0004, 0.01, len(idx)), index=idx)
+    noise = pd.Series(rng.normal(0, 0.002, len(idx)), index=idx)
+    r = 0.0002 + 0.8 * b + noise                        # beta 0.8, ~5% a year of alpha
+    s = relative_stats(r, b)
+    assert s["Beta"] == pytest.approx(0.8, abs=0.02)
+    assert s["Alpha"] == pytest.approx(0.0002 * 252, abs=0.02)
+    active = r - b
+    assert s["Tracking error"] == pytest.approx(active.std() * np.sqrt(252))
+    assert s["Info ratio"] == pytest.approx(active.mean() * 252 / s["Tracking error"])
+    assert relative_stats(b, b)["Tracking error"] == 0       # the benchmark vs itself
+
+
+def test_backtest_reports_info_ratio_against_benchmark(prices):
+    px = prices.rename(columns={prices.columns[0]: "SPY"})
+    res = run_backtest(px, make_strategy("equal"), lookback=126, benchmark="SPY")
+    assert {"Sharpe", "Beta", "Alpha", "Tracking error", "Info ratio"} <= set(res.stats)
+    assert "Info ratio" not in run_backtest(px, make_strategy("equal"), lookback=126).stats
+    only_spy = run_backtest(px, lambda w: pd.Series({"SPY": 1.0}), lookback=126, cost_bps=0,
+                            rebalance="D", benchmark="SPY").stats     # holds SPY from the first day
+    # one flat day before the first trade (decide at the close, trade the next bar), so not exactly 1
+    assert only_spy["Beta"] == pytest.approx(1, abs=0.01) and only_spy["Tracking error"] < 0.01
+
+
+def test_ic_t_stat_accounts_for_overlap():
+    ic = pd.Series(np.random.default_rng(3).normal(0.05, 0.2, 400))
+    s1, s4 = A.ic_summary(ic), A.ic_summary(ic, overlap=4)
+    assert s1["t_stat"] == pytest.approx(s1["ic_ir"] * np.sqrt(400))
+    assert s4["t_stat"] == pytest.approx(s1["t_stat"] / 2)        # sqrt(4) fewer independent readings
+
+
+def test_fundamental_law():
+    assert A.fundamental_law_ir(0.05, 100, 12) == pytest.approx(0.05 * np.sqrt(1200))
+    assert A.fundamental_law_ir(0.0, 50, 12) == 0

@@ -100,6 +100,9 @@ class FactorExposure:
     specific_share: float           # the rest: company-specific risk
     alpha_annual: float             # return not explained by the factors (noisy!)
     days: int
+    alpha_t: float = float("nan")           # t-stat of that alpha (|t| < 2: indistinguishable from 0)
+    residual_vol: float = float("nan")      # yearly volatility of what the factors don't explain
+    appraisal_ratio: float = float("nan")   # alpha / residual vol: the factor-adjusted info ratio
 
 
 def factor_exposure(port: pd.Series, holdings: pd.DataFrame, factors: pd.DataFrame) -> FactorExposure:
@@ -139,8 +142,12 @@ def factor_exposure(port: pd.Series, holdings: pd.DataFrame, factors: pd.DataFra
         if len(d) > 60:
             c, *_ = _ols(d["_h"], d[factors.columns])
             by[col] = pd.Series(c[1:], index=factors.columns)
-    return FactorExposure(loadings, pd.DataFrame(by).T, r2, 1 - r2,
-                          float(coef[0] * TRADING_DAYS), len(y))
+    alpha = float(coef[0] * TRADING_DAYS)
+    res_vol = float(np.std(resid, ddof=X.shape[1] + 1) * np.sqrt(TRADING_DAYS))
+    return FactorExposure(loadings, pd.DataFrame(by).T, r2, 1 - r2, alpha, len(y),
+                          alpha_t=float(coef[0] / se[0]) if se[0] > 0 else float("nan"),
+                          residual_vol=res_vol,
+                          appraisal_ratio=alpha / res_vol if res_vol > 0 else float("nan"))
 
 
 def style_analysis(port: pd.Series, sector_returns: pd.DataFrame) -> tuple[pd.Series, float]:

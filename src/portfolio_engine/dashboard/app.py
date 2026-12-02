@@ -71,11 +71,14 @@ STAT_NAME = {
     "Sortino": "Return per downside risk", "MaxDD": "Worst drop", "Calmar": "Return per worst drop",
     "VaR95": "Bad day", "CVaR95": "Very bad day (avg.)", "Turnover/yr": "Traded per year",
     "Beta": "Market exposure (beta)", "Final value": "Ended with", "Avg. drift": "Avg. drift from target",
+    "Alpha": "Alpha vs. SPY", "Active return": "Beat SPY by (yearly)", "Tracking error": "Tracking error",
+    "Info ratio": "Info ratio vs. SPY",
 }
 STAT_HELP = {
     "Yearly return": "Average growth per year, compounded (CAGR).",
     "Volatility": "Typical yearly swing. Lower = smoother ride.",
-    "Return per risk": "Sharpe ratio: return divided by volatility. Higher is better; 1+ is strong.",
+    "Return per risk": "Sharpe ratio: average yearly return divided by volatility (cash's return taken "
+                       "as 0). Higher is better; 1+ is strong over long periods.",
     "Return per downside risk": "Sortino ratio: like Sharpe, but only counts drops as risk.",
     "Worst drop": "Largest fall from a peak to a low (max drawdown).",
     "Return per worst drop": "Calmar ratio: yearly return divided by the worst drop.",
@@ -84,6 +87,13 @@ STAT_HELP = {
     "Traded per year": "How much of the portfolio was bought/sold per year. 1.0 = all of it once.",
     "Market exposure (beta)": "How much it moved with the S&P 500 (SPY). 1.0 = one-for-one; 0.5 = half as much.",
     "Ended with": "Account value at the end, contributions included.",
+    "Alpha vs. SPY": "Jensen's alpha: yearly return left over after taking out beta × SPY's return. "
+                     "Positive = earned more than its market exposure alone explains.",
+    "Beat SPY by (yearly)": "Active return: average yearly return minus SPY's. Negative = lagged SPY.",
+    "Tracking error": "How much its returns differ from SPY's each year (volatility of the difference). "
+                      "Low = hugs the index; high = a very different ride.",
+    "Info ratio vs. SPY": "Information ratio: beat-SPY-by ÷ tracking error. Sharpe ratio, but against the "
+                          "index instead of cash. 0.5 is good, 1.0 is rare.",
     "Avg. drift from target": "Average gap between the actual mix and the strategy's target (largest holding "
                               "gap). Never selling means winners can run ahead of target.",
 }
@@ -373,10 +383,16 @@ def research_tab() -> None:
     t1, t2, t3, t4 = st.columns(4)
     tile(t1, "Years tested", f"{rv.equity.index[0]:%Y}–{rv.equity.index[-1]:%Y}")
     tile(t2, "Holdings in the test", f"{prices.shape[1]}")
-    tile(t3, f"Best return per risk · {name(best)}", f"{rv.stats.loc[best, 'Sharpe']:.2f}",
+    tile(t3, f"Best Sharpe (return per risk) · {name(best)}", f"{rv.stats.loc[best, 'Sharpe']:.2f}",
          help=STAT_HELP["Return per risk"])
-    tile(t4, f"Smallest worst drop · {name(shallow)}", f"{rv.stats.loc[shallow, 'MaxDD']:.1%}",
-         help=STAT_HELP["Worst drop"])
+    if "Info ratio" in rv.stats and rv.stats["Info ratio"].notna().any():
+        best_ir = rv.stats["Info ratio"].idxmax()
+        tile(t4, f"Best info ratio vs. SPY · {name(best_ir)}", f"{rv.stats.loc[best_ir, 'Info ratio']:.2f}",
+             help=STAT_HELP["Info ratio vs. SPY"] + f" Smallest worst drop: {name(shallow)} "
+                  f"({rv.stats.loc[shallow, 'MaxDD']:.1%}).")
+    else:
+        tile(t4, f"Smallest worst drop · {name(shallow)}", f"{rv.stats.loc[shallow, 'MaxDD']:.1%}",
+             help=STAT_HELP["Worst drop"])
 
     # --- growth + drawdown
     left, right = st.columns(2)
@@ -411,7 +427,8 @@ def research_tab() -> None:
     st.markdown("##### How each strategy did")
     table = rv.stats.rename(columns=STAT_NAME, index=name)
     table.index.name = "Strategy"
-    pct = [STAT_NAME[c] for c in ("CAGR", "Vol", "MaxDD", "VaR95", "CVaR95", "Avg. drift")]
+    pct = [STAT_NAME[c] for c in ("CAGR", "Vol", "MaxDD", "VaR95", "CVaR95", "Avg. drift", "Alpha",
+                                  "Active return", "Tracking error")]
     usd = [STAT_NAME["Final value"]]
     st.dataframe(table.style.format({c: "{:.1%}" for c in pct if c in table.columns} |
                                     {c: "${:,.0f}" for c in usd if c in table.columns} |
@@ -529,19 +546,32 @@ def research_tab() -> None:
                           hovermode="x unified")
         chart(style(fig, height=320))
         sig = summary.rename(index=lambda k: SIGNAL_NAME.get(k, k),
-                             columns={"mean_ic": "Avg. ranking accuracy", "ic_ir": "Consistency",
-                                      "hit_rate": "Months it worked", "n": "Months tested"})
+                             columns={"mean_ic": "Avg. ranking accuracy (IC)", "ic_ir": "Consistency (IC IR)",
+                                      "t_stat": "Confidence (t)", "hit_rate": "Times it worked",
+                                      "implied_ir": "Best-case info ratio", "n": "Readings"})
         sig.index.name = "Signal"
-        st.dataframe(sig.style.format({"Avg. ranking accuracy": "{:.3f}", "Consistency": "{:.2f}",
-                                       "Months it worked": "{:.0%}", "Months tested": "{:.0f}"}),
+        st.dataframe(sig.style.format({"Avg. ranking accuracy (IC)": "{:.3f}", "Consistency (IC IR)": "{:.2f}",
+                                       "Confidence (t)": "{:.1f}", "Times it worked": "{:.0%}",
+                                       "Best-case info ratio": "{:.2f}", "Readings": "{:.0f}"}),
                      width="stretch", column_config={
-                         "Avg. ranking accuracy": st.column_config.Column(
-                             help="Information coefficient (IC): correlation between the ranking and next "
-                                  "month's returns. 0.05 is already useful; 0 is a coin flip."),
-                         "Consistency": st.column_config.Column(
-                             help="IC IR: average accuracy divided by how much it varies. Above 0.5 is steady."),
+                         "Avg. ranking accuracy (IC)": st.column_config.Column(
+                             help="Information coefficient (IC): rank correlation between the signal and the "
+                                  "next month's returns. 0.05 is already useful; 0 is a coin flip."),
+                         "Consistency (IC IR)": st.column_config.Column(
+                             help="IC IR: average IC divided by how much it varies from reading to reading. "
+                                  "Above 0.5 is steady."),
+                         "Confidence (t)": st.column_config.Column(
+                             help="t-statistic of the average IC, corrected for overlapping monthly windows. "
+                                  "Above 2 means it's unlikely to be luck."),
+                         "Times it worked": st.column_config.Column(
+                             help="Share of weekly readings where the IC was above 0."),
+                         "Best-case info ratio": st.column_config.Column(
+                             help="Fundamental law of active management: IR ≈ IC × √(holdings × 12 monthly "
+                                  "rebalances). An upper bound: it assumes independent bets, shorting and no "
+                                  "costs, so a long-only portfolio gets less."),
                      })
-        st.caption("With only a handful of holdings these numbers are noisy.")
+        st.caption("Readings are taken weekly on a 1-month-ahead return. With only a handful of holdings "
+                   "these numbers are noisy.")
 
 
 def how_to_get_there(snap, pick: str, strategy_w: pd.Series) -> None:
@@ -649,7 +679,7 @@ def diversify_section(snap) -> None:
         return
     sort_opts = c.attrs["sort options"]
     by = d3.selectbox("Rank funds by", list(sort_opts), index=1, format_func=sort_opts.get, key="div_sort")
-    asc = by != "return change"
+    asc = by not in ("return change", "sharpe change")
     c = c.sort_values(by, ascending=asc, na_position="last").reset_index(drop=True)
 
     cur, t = dv.current, hr.table.set_index("symbol")
@@ -659,7 +689,7 @@ def diversify_section(snap) -> None:
     with st.container(border=True):
         st.markdown(
             f"- Your invested holdings: beta **{cur['beta']:.2f}**, yearly return **{cur['return']:.1%}**, "
-            f"volatility **{cur['vol']:.1%}** over the last {years} years. **{top}** is "
+            f"volatility **{cur['vol']:.1%}**, Sharpe **{cur['sharpe']:.2f}** over the last {years} years. **{top}** is "
             f"{t.loc[top, 'weight']:.0%} of the dollars but {cur['top_risk_share']:.0%} of the risk.\n"
             f"- **Least return given up per exposure removed:** "
             + ", ".join(f"{r.symbol} ({r['return cost per 0.1 beta']:.1%} a year per 0.10 of beta)"
@@ -701,11 +731,12 @@ def diversify_section(snap) -> None:
     chart(fig, right)
 
     cols = ["symbol", "what it is", "fund's own return", "return change", "beta change",
-            "return cost per 0.1 beta", "vol change", "corr to your mix", "max drawdown after",
-            f"{top} risk share after", "effective bets after"]
+            "return cost per 0.1 beta", "vol change", "sharpe after", "sharpe change", "corr to your mix",
+            "max drawdown after", f"{top} risk share after", "effective bets after"]
     fmt = {"fund's own return": "{:.1%}", "return change": "{:+.2%}", "beta change": "{:+.3f}",
            "return cost per 0.1 beta": "{:.2%}", "vol change": "{:+.1%}", "corr to your mix": "{:.2f}",
-           "max drawdown after": "{:.1%}", f"{top} risk share after": "{:.0%}", "effective bets after": "{:.1f}"}
+           "max drawdown after": "{:.1%}", f"{top} risk share after": "{:.0%}", "effective bets after": "{:.1f}",
+           "sharpe after": "{:.2f}", "sharpe change": "{:+.2f}"}
     st.dataframe(c[cols].style.format(fmt, na_rep="—"), hide_index=True, width="stretch",
                  column_config={
                      "return cost per 0.1 beta": st.column_config.Column(
@@ -714,6 +745,8 @@ def diversify_section(snap) -> None:
                               "reduce exposure."),
                      "fund's own return": st.column_config.Column(
                          help="The fund's yearly return over the same window, interest and dividends included."),
+                     "sharpe after": st.column_config.Column(
+                         help="Sharpe ratio (return per unit of volatility) of your mix with this fund added."),
                  })
     st.caption(f"All measured over the same {years}-year window with interest and dividends included. "
                "A fund's past return in one window says little about the next one.")
@@ -923,6 +956,19 @@ def _risk_body(hf: str, bench: str, years: int, with_cash: bool = True) -> None:
                    f"(CVaR): {s['cvar_1d']:.2%}, about {money(s['cvar_1d'] * hr.measured_value)}.")
     tile(t5, "Max drawdown", f"{s['max drawdown']:.1%}", help=f"{bench}: {s['benchmark max drawdown']:.1%}")
 
+    r0, r1, r2, r3, r4, r5 = st.columns(6)
+    tile(r0, "Yearly return", f"{s['annual return']:.1%}", help=f"{bench}: {s['benchmark return']:.1%} (CAGR).")
+    tile(r1, "Sharpe ratio", f"{s['sharpe']:.2f}",
+         help=f"Return per unit of volatility (cash's return taken as 0). {bench}: {s['benchmark sharpe']:.2f}.")
+    tile(r2, "Sortino ratio", f"{s['sortino']:.2f}", help="Like Sharpe, but only down days count as risk.")
+    tile(r3, "Alpha", f"{s['alpha']:+.1%}",
+         help=f"Yearly return beyond what beta × {bench} explains (Jensen's alpha). Noisy over a few years.")
+    tile(r4, "Tracking error", f"{s['tracking error']:.1%}",
+         help=f"How much your yearly returns differ from {bench}'s. Active return: {s['active return']:+.1%} a year.")
+    tile(r5, "Info ratio", f"{s['info ratio']:.2f}",
+         help=f"Information ratio vs. {bench}: active return ÷ tracking error: how much you beat (or lagged) {bench} per unit of "
+              f"difference from it. 0.5 is good, 1.0 is rare; negative = lagged.")
+
     t = hr.table
     left, right = st.columns(2)
     fig = go.Figure()
@@ -982,6 +1028,9 @@ def _risk_body(hf: str, bench: str, years: int, with_cash: bool = True) -> None:
         st.markdown(
             f"- **Volatility:** typical yearly swing (one standard deviation of annual returns).\n"
             f"- **Beta:** market exposure. 1.0 moves like {bench}; above 1 amplifies it.\n"
+            f"- **Sharpe / Sortino:** yearly return per unit of volatility (Sortino counts only down days).\n"
+            f"- **Alpha, tracking error, info ratio:** how you did *relative to* {bench}. Info ratio is "
+            f"the Sharpe ratio of the gap between you and {bench}.\n"
             f"- **Share of risk:** each holding's contribution to total variance. It's weight × how "
             f"much the holding moves with the whole portfolio, so a volatile stock can be most of "
             f"the risk without being most of the money.\n"
@@ -1041,6 +1090,11 @@ def exposure_tab() -> None:
                 f"{r['factor']} ({r['meaning']})" for _, r in light.iterrows()) + ".")
         lines.append(f"- **{fe.specific_share:.0%}** of your daily moves aren't explained by any factor: "
                      "that's company-specific risk from holding a few individual stocks.")
+        lines.append(f"- **Alpha after factors:** {fe.alpha_annual:+.1%} a year (t {fe.alpha_t:.1f}), with "
+                     f"{fe.residual_vol:.1%} of unexplained yearly swing, so an **appraisal ratio** "
+                     f"(factor-adjusted info ratio) of **{fe.appraisal_ratio:.2f}**. "
+                     + ("That's unlikely to be luck." if abs(fe.alpha_t) >= 2 else
+                        "With |t| under 2 it can't be told apart from zero."))
         st.markdown("\n".join(lines))
 
     left, right = st.columns(2)
@@ -1102,6 +1156,196 @@ def exposure_tab() -> None:
                       "equals your beta and the rest are tilts on top of it. Low-volatility and big-tech "
                       "spreads overlap heavily with Value (correlation ~0.8) and are left out to keep the "
                       "loadings stable; tech concentration shows up in the sector look-alike instead.")
+
+
+def stress_tab() -> None:
+    from portfolio_engine.research import factors as F
+    from portfolio_engine.research import stress as S
+    c1, c2, c3 = st.columns([1, 1, 2], vertical_alignment="bottom")
+    years = c1.selectbox("Measure over", [1, 2, 3, 5], index=2, format_func=lambda y: f"{y} years",
+                         key="st_years")
+    with_cash = c2.toggle("Count cash", value=True, key="st_cash",
+                          help="On: cash doesn't move, so it softens every hit (whole account). "
+                               "Off: invested holdings only.")
+    try:
+        snap, _, asof = read_holdings()
+    except ConfigError as e:
+        st.info(str(e))
+        return
+    start = f"{pd.Timestamp.today().year - years - 1}-01-01"
+    try:
+        prices, _ = cached_holdings_prices(tuple(V.exposure_tickers(snap)), "SPY", start)
+        sv = V.stress_view(snap, prices, lookback=252 * years, include_cash=with_cash)
+    except (DataError, ValueError) as e:
+        st.error(str(e))
+        return
+    if sv.sectors.empty:
+        st.error("No sector fund history available.")
+        return
+
+    def label(s):
+        return F.SECTORS.get(s, s)
+
+    st.caption(f"What your holdings did when a sector moved, {sv.start:%b %Y} to {sv.end:%b %Y}, with "
+               f"today's weights held fixed, applied to {money(sv.value)}"
+               + (" (cash included)" if sv.invested_share < 1 else "") + ". "
+               + (f"Left out (too little history): {', '.join(sv.excluded)}. " if sv.excluded else "")
+               + "Past behaviour, not a forecast.")
+
+    # --- the scenario
+    with st.container(border=True):
+        st.markdown("**Scenario: one sector has a bad day**")
+        a, b, c = st.columns([1.2, 1, 1.6], vertical_alignment="bottom")
+        secs = list(sv.sectors.columns)
+        pick = a.selectbox("Sector", secs, index=secs.index("XLK") if "XLK" in secs else 0,
+                           format_func=lambda s: f"{label(s)} ({s})", key="st_sector")
+        shock = b.slider("Sector fund moves", -10.0, 5.0, -3.0, 0.5, format="%.1f%%", key="st_shock") / 100
+        mode = c.radio("Kind of day", list(S.MODES), format_func=S.MODES.get, key="st_mode",
+                       help="Falls: the sector drops and, as usually happens, drags the S&P 500 with it. "
+                            "Lags: money rotates out of the sector while the market as a whole stays flat.")
+        sc = S.scenario(sv.rets, sv.weights, sv.sectors[pick], sv.market, shock, mode=mode, value=sv.value)
+
+    t1, t2, t3, t4 = st.columns(4)
+    tile(t1, "Expected move", f"{'+' if sc.expected >= 0 else '−'}{money(abs(sc.expected * sv.value))}",
+         delta=f"{sc.expected:+.2%}", help=f"Your beta to {label(pick)} × the {shock:+.1%} move.")
+    lo, hi = (sc.expected - sc.band) * sv.value, (sc.expected + sc.band) * sv.value
+    sign = lambda x: f"{'+' if x >= 0 else '−'}{money(abs(x))}"           # noqa: E731
+    tile(t2, "Typical range", f"{sign(lo)} to {sign(hi)}",
+         help="About 2 days in 3 like this land inside this range. The spread is the part of your "
+              "moves the sector doesn't explain, mostly company-specific risk.")
+    tile(t3, "S&P 500 on such a day", f"{sc.market_move:+.2%}",
+         help="What SPY has typically done when this sector moved this much." if mode == "falls"
+              else "Held flat by definition: only the sector's own move is applied.")
+    tile(t4, f"{label(pick)} explains", f"{sc.r2:.0%}",
+         help="Share of your day-to-day swings this sector accounts for"
+              + (" together with the market." if mode == "lags" else "."))
+
+    tb = sc.table
+    left, right = st.columns([3, 2])
+    fig = go.Figure()
+    fig.add_bar(y=tb["holding"], x=tb["expected $"], orientation="h", showlegend=False,
+                marker_color=[SERIES[7] if v < 0 else SERIES[2] for v in tb["expected $"]],
+                error_x=dict(type="data", array=tb["band $"], color=NEUTRAL, thickness=1.2, width=4),
+                customdata=tb[["expected", "beta", "band $"]].values,
+                hovertemplate="%{y}: %{x:$,.0f} (%{customdata[0]:+.2%})<br>beta %{customdata[1]:.2f}"
+                              " · ± %{customdata[2]:$,.0f} typical spread<extra></extra>")
+    fig.add_vline(x=0, line=dict(color=NEUTRAL, width=1))
+    fig.update_layout(title="Expected dollar move per holding (whiskers = typical spread)", bargap=0.35)
+    style(fig, height=max(280, 44 * len(tb) + 110))
+    fig.update_xaxes(tickformat="$,.0f", showgrid=True)
+    fig.update_yaxes(autorange="reversed", showgrid=False, type="category", tickmode="linear", dtick=1)
+    chart(fig, left)
+
+    with right.container(border=True):
+        st.markdown("##### Per holding")
+        st.dataframe(tb.drop(columns=["fit"]).rename(columns={
+            "holding": "Holding", "weight": "Weight", "beta": "Beta", "expected": "Move",
+            "band": "± spread", "expected $": "Move $", "band $": "± $"}).style.format(
+            {"Weight": "{:.1%}", "Beta": "{:+.2f}", "Move": "{:+.2%}", "± spread": "{:.2%}",
+             "Move $": "${:,.0f}", "± $": "${:,.0f}"}), hide_index=True, width="stretch")
+        st.caption("The holdings' ± spreads add up to more than the portfolio range: company-specific "
+                   "surprises partly cancel out across holdings. That's diversification at work.")
+
+    # --- what actually happened
+    st.markdown(f"#### {label(pick)}'s 10 worst days, with today's mix")
+    rp = S.replay(sv.rets, sv.weights, sv.sectors[pick], sv.market, n=10, value=sv.value)
+    left, right = st.columns([2, 3])
+    df = pd.concat([(sv.rets @ sv.weights).rename("you"), sv.sectors[pick].rename("sec")], axis=1).dropna()
+    fig = go.Figure()
+    fig.add_scatter(x=df["sec"], y=df["you"], mode="markers", name="Every day",
+                    marker=dict(size=4, color=NEUTRAL, opacity=0.45),
+                    hovertemplate="%{x:+.2%} sector → %{y:+.2%} you<extra></extra>")
+    fig.add_scatter(x=rp["sector"], y=rp["you"], mode="markers", name="10 worst sector days",
+                    marker=dict(size=9, color=SERIES[7]), text=[f"{d:%b %d, %Y}" for d in rp["date"]],
+                    hovertemplate="%{text}<br>%{x:+.2%} sector → %{y:+.2%} you<extra></extra>")
+    xs = np.array([df["sec"].min(), df["sec"].max()])
+    beta = float(np.cov(df["you"], df["sec"])[0, 1] / df["sec"].var())
+    fig.add_scatter(x=xs, y=beta * xs, mode="lines", name=f"Typical: {beta:.2f}× the sector",
+                    line=dict(color=SERIES[0], width=2), hoverinfo="skip")
+    fig.update_layout(title=f"Your day vs. {label(pick)}'s day")
+    style(fig, height=380)
+    fig.update_xaxes(tickformat="+.0%", title_text=f"{pick} daily move", showgrid=True)
+    fig.update_yaxes(tickformat="+.0%", title_text="Your daily move")
+    chart(fig, left)
+
+    with right.container(border=True):
+        st.dataframe(rp.rename(columns={
+            "date": "Date", "sector": pick, "market": "SPY", "you": "You", "you $": "You $",
+            "predicted": "Beta said", "hit hardest": "Hit hardest", "its move": "Its move"}).style.format(
+            {"Date": "{:%b %d, %Y}", pick: "{:+.2%}", "SPY": "{:+.2%}", "You": "{:+.2%}",
+             "You $": "${:,.0f}", "Beta said": "{:+.2%}", "Its move": "{:+.2%}"}),
+            hide_index=True, width="stretch", column_config={
+                "Beta said": st.column_config.Column(help="What the typical relationship predicted. When "
+                                                          "'You' is much worse, the day hit harder than normal."),
+                "Hit hardest": st.column_config.Column(help="The holding that cost the most dollars that day.")})
+        worse = int((rp["you"] < rp["predicted"]).sum())
+        st.caption(f"On {worse} of these {len(rp)} days you did worse than the beta predicted. Bad days "
+                   "tend to pull everything down together, so a beta measured on normal days can "
+                   "understate them.")
+
+    # --- every sector at once
+    st.markdown("#### Across all sectors")
+    sens = sv.sensitivity
+    left, right = st.columns(2)
+    sl = sens.iloc[::-1]
+    names = [label(s) for s in sl["sector"]]
+    fig = go.Figure()
+    fig.add_bar(y=names, x=sl["you on bad days"], orientation="h", name="You", marker_color=SERIES[0],
+                hovertemplate="%{y}: you averaged %{x:+.2%}<extra></extra>")
+    fig.add_scatter(y=names, x=sl["sector on bad days"], mode="markers", name="The sector itself",
+                    marker=dict(symbol="line-ns", size=14, line=dict(width=2, color=SERIES[7])),
+                    hovertemplate="%{y} itself: %{x:+.2%}<extra></extra>")
+    fig.add_scatter(y=names, x=sl["market on bad days"], mode="markers", name="S&P 500",
+                    marker=dict(symbol="circle", size=7, color=NEUTRAL),
+                    hovertemplate="S&P 500: %{x:+.2%}<extra></extra>")
+    fig.add_vline(x=0, line=dict(color=NEUTRAL, width=1))
+    fig.update_layout(title="Your average day on each sector's worst 1-in-20 days", bargap=0.35)
+    style(fig, height=max(380, 30 * len(sl) + 120))
+    fig.update_xaxes(tickformat="+.1%", showgrid=True)
+    fig.update_yaxes(showgrid=False, type="category", tickmode="linear", dtick=1)
+    chart(fig, left)
+
+    # --- stock-specific risk
+    sp = sv.specific.iloc[::-1]
+    homes = sp["home sector"].map(lambda s: label(s) if isinstance(s, str) else "none")
+    fig = go.Figure()
+    for col, nm, color in [("market share", "Market", SERIES[0]), ("sector share", "Home sector", SERIES[3]),
+                           ("specific share", "Company-specific", SERIES[7])]:
+        fig.add_bar(y=sp["holding"], x=sp[col], orientation="h", name=nm, marker_color=color,
+                    customdata=np.column_stack([homes, sp["specific vol"]]),
+                    hovertemplate="%{y} · " + nm + ": %{x:.0%}<br>home sector: %{customdata[0]}"
+                                  "<br>company-specific vol %{customdata[1]:.1%}/yr<extra></extra>")
+    fig.update_layout(title="What drives each holding's ups and downs", barmode="stack", bargap=0.35)
+    style(fig, height=max(380, 30 * len(sp) + 120))
+    fig.update_xaxes(tickformat=".0%", range=[0, 1], showgrid=True)
+    fig.update_yaxes(showgrid=False, type="category", tickmode="linear", dtick=1)
+    chart(fig, right)
+
+    with st.expander("Per-holding risk split"):
+        tbl = sv.specific.assign(**{"home sector": sv.specific["home sector"].map(
+            lambda s: f"{label(s)} ({s})" if isinstance(s, str) else "—")})
+        st.dataframe(tbl.rename(columns={
+            "holding": "Holding", "annual vol": "Volatility", "market beta": "Market beta",
+            "home sector": "Home sector", "sector beta": "Sector beta", "market share": "Market",
+            "sector share": "Sector", "specific share": "Company-specific",
+            "specific vol": "Company-specific vol"}).style.format(
+            {"Volatility": "{:.1%}", "Market beta": "{:.2f}", "Sector beta": "{:+.2f}", "Market": "{:.0%}",
+             "Sector": "{:.0%}", "Company-specific": "{:.0%}", "Company-specific vol": "{:.1%}"}),
+            hide_index=True, width="stretch")
+        st.caption("Home sector: the sector fund that explains the most of a holding's moves beyond "
+                   "the market. Sector beta is measured on that fund's move after the market's part is "
+                   "taken out. Company-specific risk is what neither explains: earnings, news, lawsuits.")
+    with st.expander("How this works"):
+        st.markdown(
+            "- **Expected move:** your beta to the sector fund × the shock. *Falls* uses the plain beta, "
+            "which includes the market drag that usually comes with a big sector day. *Lags* takes the "
+            "market's part out of the sector's move and holds the S&P 500 flat.\n"
+            "- **Typical range:** ± one standard deviation of what the sector doesn't explain, about "
+            "2 days in 3. Tail days can go well beyond it.\n"
+            "- **Worst days:** real history, not a model. The gap from 'Beta said' shows how much worse "
+            "crash days are than an average relationship suggests.\n"
+            "- **Bad-day averages:** for each sector, the 5% of days it did worst, and what you, the "
+            "sector and the S&P 500 averaged on them.")
 
 
 @st.cache_data(show_spinner="Loading the market…", ttl=3600)
@@ -1267,7 +1511,9 @@ def _shade(ret: float, lim: float) -> tuple[str, str]:
 
 
 SHORT_SECTOR = {"Technology": "Tech", "Consumer discretionary": "Discretionary", "Communication": "Comms",
-                "Consumer staples": "Staples", "Health care": "Health", "Real estate": "Real estate"}
+                "Consumer staples": "Staples", "Health care": "Health", "Real estate": "Real estate",
+                "Industrials": "Industrial", "Financials": "Finance", "Utilities": "Utilities",
+                "Materials": "Materials", "Energy": "Energy"}
 
 
 def _bar(seg: pd.DataFrame, lim: float, *, big: bool = False, show_from: float = 0.06,
@@ -1290,53 +1536,53 @@ def _bar(seg: pd.DataFrame, lim: float, *, big: bool = False, show_from: float =
 INK_TEXT = "#e4e2db" if DARK else "#2d2c29"
 
 
-def _market_map(m: pd.DataFrame, rets: pd.DataFrame, period: str, weights: dict, lim: float) -> None:
-    """Rectangles for every sector, sized by share of the S&P 500. Clicking one zooms into its
-    companies; the bar along the top goes back. Same shades as the pills and bars."""
+MAP_TEMPLATE = Path(__file__).with_name("market_map.html")
+
+
+def _num(v):
+    return None if v is None or v != v else float(v)
+
+
+def market_map_data(m: pd.DataFrame, rets: pd.DataFrame, period: str, weights: dict, lim: float) -> dict:
+    """Everything the map component draws: sectors, their companies, and the colors to use."""
     from portfolio_engine import market as M
-    ids, labels, parents, values, colors, texts, tips, inks = [], [], [], [], [], [], [], []
-
-    def add(i, label, parent, value, ret, text, tip):
-        bg, fg = _shade(ret, lim)
-        ids.append(i); labels.append(label); parents.append(parent); values.append(value)
-        colors.append(bg); inks.append(INK_TEXT if fg == "inherit" else fg)
-        texts.append(text); tips.append(tip)
-
-    spx = rets.loc["SPY", period]
-    total = sum(weights.get(f, 0) for f in M.SECTOR_FUNDS) or 1.0
-    add("root", "S&P 500", "", total, spx, f"{_pct(spx)}", f"S&P 500 · {_pct(spx)}")
+    sectors = []
     for f in sorted(M.SECTOR_FUNDS, key=lambda x: -weights.get(x, 0)):
         w, d = weights.get(f, 0), m[m["fund"] == f]
         if w <= 0 or d.empty:
             continue
         name_, r = M.SECTOR_FUNDS[f][0], rets.loc[f, period]
-        add(f, name_, "root", w, r, _pct(r),
-            f"{name_} · {w:.1%} of the S&P 500 · {len(d)} companies · {_pct(r)}<br>Click to break it down")
         names = dict(zip(d["symbol"], d["name"]))
-        # every company gets its own rectangle; only microscopic ones (<0.15% of the sector) merge
+        kids = []
         for _, c in M.segments(d, "weight", period, "symbol", min_share=0.0015, max_named=120).iterrows():
             many = c["count"] > 1
-            add(f"{f}/{c['label']}", c["label"], f, w * c["share"], c["ret"], _pct(c["ret"]),
-                (f"{c['label']} smaller companies · {c['share']:.1%} of {name_} · avg {_pct(c['ret'])}" if many else
-                 f"{names.get(c['label'], c['label'])} · {c['share']:.1%} of {name_} · {_pct(c['ret'])}"))
+            kids.append({"id": f"{f}/{c['label']}", "label": c["label"], "weight": float(c["share"]),
+                         "ret": _num(c["ret"]),
+                         "name": f"{c['label']} smaller companies" if many else names.get(c["label"], c["label"]),
+                         "tip": [f"{c['label'] if not many else 'Group'} · {c['share']:.1%} of {name_}",
+                                 ("avg " if many else "") + (_pct(c["ret"]) or "no price")]})
+        sectors.append({"id": f, "label": name_, "short": SHORT_SECTOR.get(name_, name_), "weight": float(w),
+                        "ret": _num(r), "name": name_, "children": kids,
+                        "tip": [f"{w:.1%} of the S&P 500 · {len(d)} companies",
+                                f"{_pct(r)} {PERIOD_LABEL[period].lower()}", "Click to break it down"]})
+    return {"sectors": sectors, "spx": _num(rets.loc["SPY", period]), "lim": float(lim),
+            "up": UP, "down": DOWN, "neutral": NEUTRAL_FILL, "ink": INK_TEXT, "dark": DARK}
 
-    values[0] = sum(v for v, par in zip(values, parents) if par == "root")   # parts must add up exactly
-    fig = go.Figure(go.Treemap(
-        ids=ids, labels=labels, parents=parents, values=values, branchvalues="total", maxdepth=2,
-        customdata=np.column_stack([texts, tips]),
-        marker=dict(colors=colors, cornerradius=12, line=dict(width=4, color=PAGE), pad=dict(t=30, l=4, r=4, b=4)),
-        texttemplate="<b>%{label}</b><br>%{customdata[0]}", textposition="middle center",
-        textfont=dict(family=FONT, size=17, color=inks),
-        hovertemplate="%{customdata[1]}<extra></extra>",
-        pathbar=dict(visible=True, thickness=30, textfont=dict(family=FONT, size=14)),
-        tiling=dict(pad=4), sort=True, root=dict(color="rgba(0,0,0,0)")))
-    fig.update_layout(height=520, margin=dict(l=0, r=0, t=0, b=0), paper_bgcolor="rgba(0,0,0,0)",
-                      font=dict(family=FONT), uniformtext=dict(minsize=11, mode="hide"))
+
+def _market_map(m: pd.DataFrame, rets: pd.DataFrame, period: str, weights: dict, lim: float,
+                height: int = 560) -> None:
+    """Smooth, rounded sector map (custom HTML/JS): click a sector and it glides open into its
+    companies; colors ease between refreshes instead of snapping."""
+    import json
+
+    import streamlit.components.v1 as components
+    data = market_map_data(m, rets, period, weights, lim)
+    page = MAP_TEMPLATE.read_text()
+    page = (page.replace("__DATA__", json.dumps(data).replace("</", "<\\/"))
+                .replace("__HEIGHT__", str(height)).replace("__PAGE__", PAGE)
+                .replace("__INK__", INK_TEXT).replace("__MUTED__", "rgba(127,127,127,.95)"))
     st.markdown("#### Market map")
-    st.caption("Each rectangle is a sector, sized by its share of the S&P 500. **Click a sector to break it "
-               "down into its companies.** Click the bar along the top to go back. Hover for details.")
-    with st.container(border=True):
-        st.plotly_chart(fig, width="stretch", theme=None, config={"displayModeBar": False})
+    components.html(page, height=height + 4, scrolling=False)
 
 
 def _breakdown(m: pd.DataFrame, rets: pd.DataFrame, period: str, weights: dict) -> None:
@@ -1557,7 +1803,8 @@ def _sector_page(pick, period, rets, hist, weights, yahoo_symbol, asof, intra=No
 
 def contribute_tab() -> None:
     from portfolio_engine.brokers.manual import yahoo_symbol
-    from portfolio_engine.contribute import (DAYS_BETWEEN, FREQUENCIES, METHODS, plan_contribution,
+    from portfolio_engine.contribute import (DAYS_BETWEEN, FREQUENCIES, METHODS, NEEDS_HISTORY,
+                                             STAT_OF, past_return_stats, plan_contribution,
                                              schedule_test, target_weights)
     try:
         snap, _, asof = read_holdings()
@@ -1580,7 +1827,7 @@ def contribute_tab() -> None:
                           help="Off: fractional amounts, entered in Robinhood as dollar orders.")
 
     returns, cfg_targets = None, None
-    if method in ("risk_parity", "min_var"):
+    if method in NEEDS_HISTORY:
         start = f"{pd.Timestamp.today().year - 4}-01-01"
         try:
             px, _ = cached_holdings_prices(tuple(V.holdings_symbols(snap)), "SPY", start)
@@ -1612,8 +1859,17 @@ def contribute_tab() -> None:
     tile(t4, "Done around", f"{end:%b %Y}")
     asof_caption(asof)
     if left_out:
-        st.caption(f"{', '.join(left_out)} has too little price history for a risk-based split, so it "
+        st.caption(f"{', '.join(left_out)} has too little price history for a history-based split, so it "
                    f"keeps its current share.")
+    if method in ("returns", "return_per_risk"):
+        held = [c for c in dict.fromkeys(V.holdings_symbols(snap)) if c in returns.columns]
+        stats = past_return_stats(returns[held].dropna(axis=1, thresh=126).dropna())
+        st.caption("Past 3 years, per year: " + " · ".join(
+            f"**{s}** {row['return']:+.1%} return, {row['vol']:.0%} volatility, "
+            f"{row['return_per_risk']:.2f} per unit of risk"
+            for s, row in stats.sort_values(STAT_OF[method], ascending=False).iterrows())
+            + ". Holdings that lost money get no new money. Chasing past winners concentrates the mix, "
+              "and past returns don't predict future ones; this is analysis, not advice.")
 
     left, right = st.columns([2, 3])
     with left.container(border=True):
@@ -1693,8 +1949,8 @@ h3.selectbox("Refresh every", [15, 30, 60, 300], index=1, key="live_every",
              format_func=lambda s: f"{s}s" if s < 60 else f"{s // 60} min",
              disabled=not st.session_state.get("live_on", True))
 st.caption("Local and view-only. Runs on 127.0.0.1; there is no button that places orders.")
-tab_m, tab_r, tab_k, tab_e, tab_c, tab_a = st.tabs(["Market", "Research", "Holdings risk", "Exposure",
-                                                    "Contribute", "Account"])
+tab_m, tab_r, tab_k, tab_e, tab_s, tab_c, tab_a = st.tabs(["Market", "Research", "Holdings risk", "Exposure",
+                                                           "Sector stress", "Contribute", "Account"])
 with tab_m:
     market_tab()
 with tab_r:
@@ -1703,6 +1959,8 @@ with tab_k:
     risk_tab()
 with tab_e:
     exposure_tab()
+with tab_s:
+    stress_tab()
 with tab_c:
     contribute_tab()
 with tab_a:

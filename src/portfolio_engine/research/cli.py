@@ -33,6 +33,8 @@ def add_research_parsers(sub) -> None:
     b.add_argument("--rebalance", default="M", choices=["D", "W", "M", "Q"])
     b.add_argument("--cost-bps", type=float, default=5.0)
     b.add_argument("--compare", action="store_true", help="run every optimizer and compare")
+    b.add_argument("--benchmark", default="SPY",
+                   help="ticker in the data to measure beta, alpha, tracking error and info ratio against")
 
     s = sub.add_parser("simulate", help="Monte Carlo with monthly contributions (research only)")
     _data_args(s)
@@ -65,7 +67,7 @@ def _alpha(args) -> dict[str, float]:
 
 
 def _fmt(df: pd.DataFrame) -> str:
-    pct = {"CAGR", "Vol", "MaxDD", "VaR95", "CVaR95"}
+    pct = {"CAGR", "Vol", "MaxDD", "VaR95", "CVaR95", "Alpha", "Active return", "Tracking error"}
     f = df.copy().astype(object)
     for c in df.columns:
         f[c] = df[c].map(lambda x, c=c: f"{x:.1%}" if c in pct else f"{x:.2f}")
@@ -83,13 +85,18 @@ def dispatch(args) -> int:
     if args.cmd == "backtest":
         if args.compare:
             table = compare(prices, list(OPTIMIZERS), lookback=args.lookback,
-                            rebalance=args.rebalance, cost_bps=args.cost_bps, **kw)
+                            rebalance=args.rebalance, cost_bps=args.cost_bps,
+                            benchmark=args.benchmark, **kw)
             print(_fmt(table))
         else:
             res = run_backtest(prices, make_strategy(args.method, **kw), name=args.method,
-                               lookback=args.lookback, rebalance=args.rebalance, cost_bps=args.cost_bps)
+                               lookback=args.lookback, rebalance=args.rebalance, cost_bps=args.cost_bps,
+                               benchmark=args.benchmark)
             print(_fmt(pd.DataFrame({args.method: res.stats}).T))
             print("\nLatest weights:\n" + res.weights.iloc[-1].round(4).to_string())
+        if args.benchmark not in prices.columns:
+            print(f"\n(No {args.benchmark} in the data, so no alpha / tracking error / info ratio. "
+                  f"Add it to --tickers or pass --benchmark.)")
         print("\nPast performance in a backtest does not predict future returns.")
         return 0
 

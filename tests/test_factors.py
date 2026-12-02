@@ -39,6 +39,9 @@ def test_recovers_known_loadings():
     assert fe.r2 > 0.9
     assert L["risk share"].sum() == pytest.approx(fe.r2, abs=0.02)    # factor shares add up to R²
     assert fe.by_holding.loc["P", "Market"] == pytest.approx(1.3, abs=0.05)
+    assert abs(fe.alpha_t) < 3                                         # no alpha was built in
+    assert fe.residual_vol == pytest.approx(0.002 * np.sqrt(252), rel=0.1)
+    assert fe.appraisal_ratio == pytest.approx(fe.alpha_annual / fe.residual_vol)
 
 
 def test_style_analysis_finds_the_mix():

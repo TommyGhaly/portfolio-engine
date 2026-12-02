@@ -316,6 +316,8 @@ def cmd_exposure(args) -> int:
         print(f"{r['factor']:<13}{r['loading']:>+9.2f}{r['t-stat']:>7.1f}{r['yearly swing']:>+10.1%}"
               f"{r['risk share']:>7.1%}  {r['meaning']}{flag}")
     print(f"\nFactors explain {fe.r2:.0%} of daily moves; {fe.specific_share:.0%} is company-specific.")
+    print(f"Alpha after factors: {fe.alpha_annual:+.1%}/yr (t {fe.alpha_t:.1f}); residual vol "
+          f"{fe.residual_vol:.1%}; appraisal ratio {fe.appraisal_ratio:.2f}.")
     print("\nBehaves like this mix of sector funds (fit "
           f"{ev.sector_r2:.0%}):")
     for sym, wt in ev.sectors[ev.sectors > 0.005].items():
@@ -331,7 +333,7 @@ def cmd_contribute(args) -> int:
     from datetime import date
 
     from .brokers.manual import ManualBroker, yahoo_symbol
-    from .contribute import METHODS, plan_contribution, target_weights
+    from .contribute import METHODS, NEEDS_HISTORY, plan_contribution, target_weights
     from .dashboard.views import fetch_holdings_prices, holdings_symbols
     from .research.data import DataError
 
@@ -343,7 +345,7 @@ def cmd_contribute(args) -> int:
         b.disconnect()
     returns = cfg_targets = None
     try:
-        if args.method in ("risk_parity", "min_var"):
+        if args.method in NEEDS_HISTORY:
             start = date(date.today().year - 4, 1, 1).isoformat()
             px, _ = fetch_holdings_prices(holdings_symbols(snap), "SPY", start)
             returns = px.pct_change().iloc[-756:]
@@ -361,7 +363,7 @@ def cmd_contribute(args) -> int:
         print(f"{r['symbol']:<8}{r['dollars']:>11,.2f}{r['shares']:>14.6f}{r['price']:>12,.2f}")
     print(f"{'total':<8}{plan.invested:>11,.2f}" + (f"   (${plan.left_over:,.2f} left over)" if plan.left_over >= 0.01 else ""))
     if left_out:
-        print(f"\n{', '.join(left_out)}: too little history for a risk-based split; keeps its current share.")
+        print(f"\n{', '.join(left_out)}: too little history for a history-based split; keeps its current share.")
     if args.repeats > 1:
         col = f"after {args.repeats}"
         print(f"\nRepeating this {args.repeats} times at today's prices:")
@@ -426,7 +428,8 @@ def build_parser() -> argparse.ArgumentParser:
     c = sub.add_parser("contribute", help="split a budget across your holdings (dollars + shares)")
     c.add_argument("budget", type=float)
     c.add_argument("--method", default="current",
-                   choices=["current", "equal", "risk_parity", "min_var", "targets"])
+                   choices=["current", "equal", "risk_parity", "min_var", "returns", "return_per_risk",
+                            "targets"])
     c.add_argument("--repeats", type=int, default=1, help="show the mix after N contributions")
     c.add_argument("--whole", action="store_true", help="whole shares only")
 

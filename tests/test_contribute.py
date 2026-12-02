@@ -116,3 +116,33 @@ def test_strategy_weights_keep_uncovered_holding_share():
     w = strategy_weights_for(snap(), {"AAA": 0.5, "BBB": 0.5})
     assert w[C.key] == pytest.approx(0.1)
     assert w[A.key] == pytest.approx(0.45) and sum(w.values()) == pytest.approx(1)
+
+
+# ------------------------------------------------------------------ return-based splits
+
+def _trend_returns():
+    # AAA: +0.08%/day, calm. BBB: +0.10%/day, 3x the noise. 300 days each.
+    # Alternating +/- shocks: exact drift and volatility, no sampling luck.
+    shock = np.tile([1.0, -1.0], 150)
+    return pd.DataFrame({"AAA": 0.0008 + 0.005 * shock, "BBB": 0.0010 + 0.015 * shock})
+
+
+def test_returns_method_favours_higher_return():
+    w, left = target_weights(snap(), "returns", returns=_trend_returns())
+    assert left == ["NEW"] and w[C.key] == pytest.approx(0.1)
+    assert sum(w.values()) == pytest.approx(1)
+    assert w[B.key] > w[A.key]                       # BBB returned more
+
+
+def test_return_per_risk_favours_calmer_winner():
+    w, _ = target_weights(snap(), "return_per_risk", returns=_trend_returns())
+    assert w[A.key] > w[B.key]                       # AAA earned more per unit of volatility
+
+
+def test_losers_get_nothing_and_all_losers_raises():
+    r = _trend_returns()
+    r["BBB"] = -0.001
+    w, _ = target_weights(snap(), "returns", returns=r)
+    assert w[B.key] == 0 and w[A.key] == pytest.approx(0.9)
+    with pytest.raises(ValueError):
+        target_weights(snap(), "return_per_risk", returns=r.assign(AAA=-0.001))

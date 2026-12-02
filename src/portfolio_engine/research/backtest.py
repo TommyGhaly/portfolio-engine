@@ -30,7 +30,35 @@ class BacktestResult:
     stats: dict = field(default_factory=dict)
 
 
-def performance_stats(r: pd.Series, turnover: pd.Series | None = None) -> dict:
+def relative_stats(r: pd.Series, bench: pd.Series) -> dict:
+    """How a strategy did against a benchmark, from daily returns (risk-free rate taken as 0).
+
+    - Beta: sensitivity to the benchmark (cov / var).
+    - Alpha: Jensen's alpha, the yearly return left after beta x benchmark is taken out.
+    - Active return: yearly average of (strategy - benchmark).
+    - Tracking error: yearly volatility of that difference.
+    - Info ratio: active return / tracking error, i.e. a Sharpe ratio measured relative
+      to the benchmark instead of relative to cash."""
+    df = pd.DataFrame({"r": r, "b": bench.reindex(r.index)}).dropna()
+    if len(df) <= 20 or df["b"].var() <= 0:
+        return {}
+    beta = float(np.cov(df["r"], df["b"])[0, 1] / df["b"].var())
+    active = df["r"] - df["b"]
+    te = float(active.std() * np.sqrt(TRADING_DAYS))
+    act = float(active.mean() * TRADING_DAYS)
+    return {
+        "Beta": beta,
+        "Alpha": float((df["r"] - beta * df["b"]).mean() * TRADING_DAYS),
+        "Active return": act,
+        "Tracking error": te,
+        "Info ratio": act / te if te > 0 else np.nan,
+    }
+
+
+def performance_stats(r: pd.Series, turnover: pd.Series | None = None,
+                      benchmark: pd.Series | None = None) -> dict:
+    """Absolute stats (Sharpe, Sortino, Calmar, ...) and, with `benchmark` daily returns,
+    the relative ones from `relative_stats` (beta, alpha, tracking error, info ratio)."""
     r = r.dropna()
     if r.empty:
         return {}
@@ -49,6 +77,8 @@ def performance_stats(r: pd.Series, turnover: pd.Series | None = None) -> dict:
     }
     if turnover is not None and len(turnover):
         out["Turnover/yr"] = turnover.sum() / years if years > 0 else np.nan
+    if benchmark is not None:
+        out |= relative_stats(r, benchmark)
     return out
 
 
@@ -62,7 +92,10 @@ def rebalance_dates(index: pd.DatetimeIndex, freq: str, start_pos: int) -> set:
 
 
 def run_backtest(prices: pd.DataFrame, strategy: Strategy, *, name: str = "strategy",
-                 lookback: int = 252, rebalance: str = "M", cost_bps: float = 5.0) -> BacktestResult:
+                 lookback: int = 252, rebalance: str = "M", cost_bps: float = 5.0,
+                 benchmark: str | None = None) -> BacktestResult:
+    """`benchmark` names a column of `prices` (e.g. "SPY") to measure beta, alpha,
+    tracking error and info ratio against; ignored if it isn't in the data."""
     prices = prices.dropna(how="all")
     rets = returns(prices).fillna(0.0)
     dates = rets.index
@@ -92,7 +125,11 @@ def run_backtest(prices: pd.DataFrame, strategy: Strategy, *, name: str = "strat
     r = pd.Series(dict(port), dtype=float)
     turnover = pd.Series(turns, dtype=float)
     return BacktestResult(name, (1 + r).cumprod(), r, pd.DataFrame(wts).T, turnover,
-                          performance_stats(r, turnover))
+                          performance_stats(r, turnover, _bench(rets, benchmark)))
+
+
+def _bench(rets: pd.DataFrame, benchmark: str | None) -> pd.Series | None:
+    return rets[benchmark] if benchmark and benchmark in rets.columns else None
 
 
 # ------------------------------------------------------------ never-sell (buy-only) backtest
@@ -111,7 +148,8 @@ class BuyOnlyResult:
 
 def run_buy_only(prices: pd.DataFrame, strategy: Strategy, *, start_weights: pd.Series,
                  start_value: float, contribution: float, name: str = "strategy",
-                 lookback: int = 252, every: str = "M", cost_bps: float = 5.0) -> BuyOnlyResult:
+                 lookback: int = 252, every: str = "M", cost_bps: float = 5.0,
+                 benchmark: str | None = None) -> BuyOnlyResult:
     """Never sell. Start from `start_weights` (e.g. what you hold today) worth `start_value`,
     then at the end of every period add `contribution`, sent to the holdings furthest
     below the strategy's target. Nothing is ever sold, so the mix only moves as fast as
@@ -160,7 +198,8 @@ def run_buy_only(prices: pd.DataFrame, strategy: Strategy, *, start_weights: pd.
         contributed[dt] = put_in
     r = pd.Series(twr, dtype=float)
     return BuyOnlyResult(name, (1 + r).cumprod(), r, pd.Series(value), pd.Series(contributed),
-                         pd.DataFrame(wts).T, pd.Series(drift, dtype=float), performance_stats(r))
+                         pd.DataFrame(wts).T, pd.Series(drift, dtype=float),
+                         performance_stats(r, benchmark=_bench(rets, benchmark)))
 
 
 # ------------------------------------------------------------ ready-made strategies
@@ -192,7 +231,7 @@ def make_strategy(method: str = "hrp", cov_model: str = "ledoit_wolf", max_weigh
 def compare(prices: pd.DataFrame, methods: list[str], **kw) -> pd.DataFrame:
     """Run several optimizers on the same data and return a stats table."""
     rows = {}
-    bt_kw = {k: kw.pop(k) for k in ("lookback", "rebalance", "cost_bps") if k in kw}
+    bt_kw = {k: kw.pop(k) for k in ("lookback", "rebalance", "cost_bps", "benchmark") if k in kw}
     for m in methods:
         res = run_backtest(prices, make_strategy(m, **kw), name=m, **bt_kw)
         rows[m] = res.stats
