@@ -214,3 +214,46 @@ def test_growth_demo_dca_vs_lump(prices):
     assert g["asset_lump"].iloc[-1] == pytest.approx(g.attrs["total"] * end[a])
     assert g["bench_price_chg"].iloc[-1] == pytest.approx(end[b] - 1)
     assert g.index.is_monotonic_increasing and g.index[-1] == prices.index[-1]
+
+
+def test_capital_gains_netting():
+    r = V.TaxRates(ordinary=0.3, long_term=0.1, state=0.0, loss_offset=3000)
+    assert V.capital_gains_tax(1000, 2000, r)["tax"] == pytest.approx(300 + 200)
+    assert V.capital_gains_tax(-500, 2000, r)["tax"] == pytest.approx(150)     # ST loss eats LT gain
+    assert V.capital_gains_tax(1000, -400, r)["tax"] == pytest.approx(180)     # LT loss eats ST gain
+    big = V.capital_gains_tax(-5000, 1000, r)
+    assert big["tax"] == 0 and big["loss_deducted"] == 3000 and big["loss_carryforward"] == 1000
+
+
+def test_withdraw_analysis_tax_aware_beats_fifo(prices):
+    r = V.TaxRates()
+    w = V.withdraw_analysis(prices.iloc[:, 0], initial=1000, monthly=100, rates=r, fraction=0.8)
+    lots = w["lots"]
+    assert w["value"] == pytest.approx(lots["value"].sum())
+    assert w["emergency"]["proceeds"] == pytest.approx(w["value"])
+    assert w["emergency"]["cash"] == pytest.approx(w["value"] - w["emergency"]["tax"])
+    assert w["efficient"]["proceeds"] == pytest.approx(0.8 * w["value"])
+    assert w["efficient"]["tax"] <= w["fifo_same"]["tax"] + 1e-9
+    assert (w["curve"]["tax_aware"] <= w["curve"]["fifo"] + 1e-6).all()
+    assert w["curve"]["fifo"].iloc[-1] == pytest.approx(w["emergency"]["tax"])
+    assert set(lots["term"]) <= {"short", "long"}
+    assert lots["cost"].sum() == pytest.approx(w["basis"])
+
+
+def test_growth_demo_mix_is_sum_of_its_parts(prices):
+    a, b, c = prices.columns[:3]
+    w = pd.Series({a: 3.0, b: 1.0})                                # normalised to 75% / 25%
+    mix = V.growth_demo(prices, w, c, initial=1000, monthly=100)
+    pa = V.growth_demo(prices, a, c, initial=750, monthly=75)
+    pb = V.growth_demo(prices, b, c, initial=250, monthly=25)
+    for col in ("asset_dca", "asset_lump"):                      # never rebalanced: parts just add up
+        assert mix[col].to_numpy() == pytest.approx((pa[col] + pb[col]).to_numpy())
+    assert mix["asset_price_chg"].iloc[-1] == pytest.approx(
+        0.75 * mix[f"chg:{a}"].iloc[-1] + 0.25 * mix[f"chg:{b}"].iloc[-1])
+    assert mix.attrs["asset"] == "Your holdings" and mix.attrs["weights"].sum() == pytest.approx(1)
+
+
+def test_growth_demo_benchmark_can_be_a_holding(prices):
+    a, b = prices.columns[:2]
+    g = V.growth_demo(prices, pd.Series({a: 0.5, b: 0.5}), b, initial=100, monthly=10)
+    assert {f"chg:{a}", f"chg:{b}"} <= set(g.columns)

@@ -1717,14 +1717,13 @@ def _market_map(m: pd.DataFrame, rets: pd.DataFrame, period: str, weights: dict,
     companies; colors ease between refreshes instead of snapping."""
     import json
 
-    import streamlit.components.v1 as components
     data = market_map_data(m, rets, period, weights, lim)
     page = MAP_TEMPLATE.read_text()
     page = (page.replace("__DATA__", json.dumps(data).replace("</", "<\\/"))
                 .replace("__HEIGHT__", str(height)).replace("__PAGE__", PAGE)
                 .replace("__INK__", INK_TEXT).replace("__MUTED__", "rgba(127,127,127,.95)"))
     st.markdown("#### Market map")
-    components.html(page, height=height + 4, scrolling=False)
+    st.iframe(page, height=height + 4)      # our own template, never user-supplied HTML
 
 
 def _breakdown(m: pd.DataFrame, rets: pd.DataFrame, period: str, weights: dict) -> None:
@@ -2092,7 +2091,12 @@ def _growth_animation(g: pd.DataFrame, a: str, b: str, speed_ms: int) -> go.Figu
     from plotly.subplots import make_subplots
     fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.38, 0.62], vertical_spacing=0.09,
                         subplot_titles=("Price change since the start", "What your account is worth"))
+    holdings = [c for c in g.columns if c.startswith("chg:")]
+    if len(holdings) < 2:                 # a single ticker is already the main line
+        holdings = []
+    show_each = len(holdings) <= 5
     lines = [  # (column, label, color, dash, row, y-format)
+        *[(c, f"{c[4:]} price", SERIES[2 + i % 6], "solid", 1, "%{y:+.1%}") for i, c in enumerate(holdings)],
         ("asset_price_chg", f"{a} price", SERIES[0], "solid", 1, "%{y:+.1%}"),
         ("bench_price_chg", f"{b} price", SERIES[1], "solid", 1, "%{y:+.1%}"),
         ("contributed", "Put in (your money)", NEUTRAL, "solid", 2, "%{y:$,.0f}"),
@@ -2103,9 +2107,10 @@ def _growth_animation(g: pd.DataFrame, a: str, b: str, speed_ms: int) -> go.Figu
     ]
     first = g.iloc[:1]
     for col, label, color, dash, row, fmt in lines:
-        put_in = col == "contributed"
+        put_in, each = col == "contributed", col.startswith("chg:")
         fig.add_scatter(x=first.index, y=first[col], name=label, mode="lines", row=row, col=1,
-                        line=dict(color=color, width=1.5 if put_in else 2.2, dash=dash,
+                        opacity=0.55 if each else 1, visible=True if not each or show_each else "legendonly",
+                        line=dict(color=color, width=1.5 if put_in or each else 2.2, dash=dash,
                                   shape="hv" if put_in else "linear"),
                         fill="tozeroy" if put_in else None,
                         fillcolor="rgba(150,150,140,0.12)" if put_in else None,
@@ -2143,13 +2148,48 @@ def _growth_animation(g: pd.DataFrame, a: str, b: str, speed_ms: int) -> go.Figu
     # Fix the axes to the full history so the lines draw into a still frame instead of rescaling.
     pad = (g.index[-1] - g.index[0]) * 0.01
     fig.update_xaxes(range=[g.index[0] - pad, g.index[-1] + pad])
-    p = g[["asset_price_chg", "bench_price_chg"]]
+    p = g[["asset_price_chg", "bench_price_chg", *(holdings if show_each else [])]]
     lo, hi = float(p.min().min()), float(p.max().max())
     fig.update_yaxes(range=[lo - 0.05 * (hi - lo), hi + 0.05 * (hi - lo)], tickformat=".0%", row=1, col=1)
     fig.add_hline(y=0, line=dict(color=NEUTRAL, width=1), row=1, col=1)
-    dollars = g.drop(columns=["asset_price_chg", "bench_price_chg"])
+    dollars = g[["contributed", "asset_dca", "bench_dca", "asset_lump", "bench_lump"]]
     fig.update_yaxes(range=[0, float(dollars.max().max()) * 1.05], tickformat="$,.0f", row=2, col=1)
     return fig
+
+
+def demo_holdings_mix(bench: str, start: pd.Timestamp, offline: bool):
+    """Today's holdings mix as weights by price symbol, plus their prices from `start`.
+    Holdings with no price history at the start are left out and named on screen, with
+    the start date that would include them. Returns None when nothing usable is left."""
+    snap, _, _ = read_holdings()
+    vals = pd.Series({V._price_symbol(p.instrument): p.value for p in snap.positions.values()})
+    vals = vals[vals > 0].groupby(level=0).sum()
+    if vals.empty:
+        st.info("Your holdings file has no positions to replay. Switch to **One ticker** above.")
+        return None
+    if offline:
+        return vals / vals.sum(), None
+    px, missing = cached_holdings_prices(tuple(vals.index), bench, f"{start:%Y-%m-%d}")
+    first = px.apply(lambda c: c.first_valid_index())
+    late = {t: first[t] for t in vals.index if t in px.columns and first[t] is not None
+            and first[t] > start + pd.Timedelta(days=31)}
+    out = sorted((set(missing) & set(vals.index)) | {t for t in vals.index if t not in px.columns})
+    keep = vals.drop(list(late) + out, errors="ignore")
+    if keep.empty:
+        st.info("None of your holdings have prices back to this start date. Try a later start.")
+        return None
+    w = keep / keep.sum()
+    left_share = 1 - keep.sum() / vals.sum()
+    st.caption("Your mix today, replayed from the start date: " + " · ".join(
+        f"**{t}** {x:.0%}" for t, x in w.sort_values(ascending=False).items())
+        + ". Uses today's split for every buy, not what you actually bought when; cash isn't included.")
+    if late or out:
+        bits = [f"{t} (trading since {d:%b %Y})" for t, d in sorted(late.items(), key=lambda kv: kv[1])]
+        bits += [f"{t} (no price data)" for t in out]
+        hint = f" Start on {max(late.values()):%b %Y} or later to include them all." if late else ""
+        st.caption(f"Left out, {left_share:.0%} of your holdings by value: {', '.join(bits)}. "
+                   f"The rest is scaled up to 100%.{hint}")
+    return w, px
 
 
 def demo_tab() -> None:
@@ -2157,8 +2197,11 @@ def demo_tab() -> None:
                "what regular investing compounded into, and what the same total would have done if "
                "invested all on day one. Past data, not a forecast or advice.")
     with st.container(border=True):
+        mode = st.radio("Invest in", ["My holdings", "One ticker"], horizontal=True, key="demo_mode",
+                        help="My holdings: each dollar is split the way your holdings file is split today.")
         c1, c2, c3, c4, c5, c6 = st.columns([1, 1, 1, 1, 1, 1])
-        asset = c1.text_input("Invest in", "QQQ", key="demo_asset").strip().upper()
+        asset = (c1.text_input("Ticker", "QQQ", key="demo_asset").strip().upper() if mode == "One ticker"
+                 else "Your holdings")
         bench = c2.text_input("Benchmark", "SPY", key="demo_bench").strip().upper()
         start = c3.date_input("Start", pd.Timestamp("2015-01-01"), min_value=pd.Timestamp("1995-01-01"),
                               max_value=pd.Timestamp.today() - pd.Timedelta(days=90), key="demo_start")
@@ -2170,16 +2213,32 @@ def demo_tab() -> None:
     if not asset or not bench or asset == bench:
         st.info("Pick two different tickers.")
         return
+    mix, hold_px = asset, None                           # what growth_demo invests in
+    if mode == "My holdings":
+        try:
+            got = demo_holdings_mix(bench, pd.Timestamp(start), offline)
+        except ConfigError as e:
+            st.info(f"{e} Or switch to **One ticker** above.")
+            return
+        except (DataError, ValueError) as e:
+            st.error(str(e))
+            return
+        if got is None:
+            return
+        mix, hold_px = got
     if initial + monthly <= 0:
         st.info("Put in a starting amount or a monthly amount.")
         return
     try:
+        tickers = list(dict.fromkeys([*(mix.index if isinstance(mix, pd.Series) else [mix]), bench]))
         if offline:
-            px = synthetic_prices(2, n_days=252 * 10, seed=7, start=str(start))
-            px.columns = [asset, bench]
+            px = synthetic_prices(len(tickers), n_days=252 * 10, seed=7, start=str(start))
+            px.columns = tickers
+        elif isinstance(mix, pd.Series):
+            px = hold_px
         else:
-            px = load_prices((asset, bench), str(start), 0)
-        g = V.growth_demo(px, asset, bench, initial=initial, monthly=monthly)
+            px = load_prices(tuple(tickers), str(start), 0)
+        g = V.growth_demo(px, mix, bench, initial=initial, monthly=monthly)
     except (DataError, ImportError, ValueError) as e:
         st.error(str(e))
         return
@@ -2213,6 +2272,118 @@ def demo_tab() -> None:
             f"in {bench} ({'+' if end['bench_lump'] >= end['bench_dca'] else '−'}"
             f"{money(abs(end['bench_lump'] - end['bench_dca']))}). Lump sum assumes you had the whole "
             f"{money(total)} on day one; monthly investing is what most people can actually do.")
+
+    # Tax lots are per security: offer the benchmark, or each holding at its share of every buy.
+    w = g.attrs["weights"]
+    choices = {t if len(w) == 1 else f"{t} ({wt:.0%} of each buy)": (t, initial * wt, monthly * wt)
+               for t, wt in w.items()}
+    choices.setdefault(bench, (bench, initial, monthly))
+    withdraw_section(px, choices)
+
+
+def _tax_curve(w: dict, fraction: float) -> go.Figure:
+    c = w["curve"].assign(pulled=lambda d: d["fraction"] * w["value"])
+    fig = go.Figure()
+    for col, label, color, dash in [("fifo", "Oldest lots first (broker default)", NEUTRAL, "dot"),
+                                    ("tax_aware", "Cheapest-tax lots first", SERIES[0], "solid")]:
+        fig.add_scatter(x=c["pulled"], y=c[col], name=label, mode="lines",
+                        line=dict(color=color, width=2.2, dash=dash),
+                        hovertemplate=f"{label}: %{{y:$,.0f}} tax<extra></extra>")
+    fig.add_vline(x=fraction * w["value"], line=dict(color=SERIES[1], width=1.5, dash="dash"),
+                  annotation_text=f"take out {fraction:.0%}", annotation_position="top left")
+    style(fig, height=320, money_y=True)
+    fig.update_layout(title_text="Tax owed vs how much you take out", hovermode="x unified")
+    fig.update_xaxes(tickformat="$,.0f", title_text="Amount taken out")
+    return fig
+
+
+def withdraw_section(px: pd.DataFrame, choices: dict[str, tuple[str, float, float]]) -> None:
+    """`choices` maps a label to (price column, starting amount, monthly amount)."""
+    st.subheader("Taking money out: what you'd keep after tax")
+    st.caption("Every monthly buy is its own tax lot with its own cost and date. **Emergency** sells "
+               "everything today. **Efficient** raises most of it by selling the lots that cost the "
+               "least tax first (losers to offset gains, then long-held lots), and leaves the "
+               "expensive-to-sell lots invested. Assumes a taxable brokerage account and US-style "
+               "rules; rough numbers, not tax advice.")
+    with st.container(border=True):
+        c1, c2, c3, c4, c5 = st.columns([1.2, 1, 1, 1, 1.6])
+        label = c1.selectbox("Account in", list(choices), key="wd_account",
+                             help="Tax lots are tracked per security. For your holdings, each one is "
+                                  "shown at its share of every monthly buy.")
+        which, initial, monthly = choices[label]
+        ordinary = c2.number_input("Income tax rate", 0.0, 0.6, 0.24, 0.01, format="%.2f", key="wd_ord",
+                                   help="Your federal bracket. Gains on lots held a year or less are taxed at this.")
+        lt = c3.number_input("Long-term gains rate", 0.0, 0.3, 0.15, 0.01, format="%.2f", key="wd_lt",
+                             help="Federal rate on lots held over a year: 0%, 15% or 20% for most people.")
+        state = c4.number_input("State tax rate", 0.0, 0.15, 0.05, 0.005, format="%.3f", key="wd_state")
+        fraction = c5.slider("Efficient: take out", 5, 100, 85, 5, format="%d%%", key="wd_frac",
+                             help="Share of the account to raise in the efficient plan.") / 100
+    rates = V.TaxRates(ordinary=ordinary, long_term=lt, state=state)
+    w = V.withdraw_analysis(px[which], initial=initial, monthly=monthly, rates=rates, fraction=fraction)
+    em, ef, ff = w["emergency"], w["efficient"], w["fifo_same"]
+
+    t1, t2, t3, t4 = st.columns(4)
+    tile(t1, f"{which} account today", money(w["value"]),
+         delta=f"{money(w['value'] - w['basis'])} gain on {money(w['basis'])} put in", delta_color="off")
+    tile(t2, "Emergency: cash in hand", money(em["cash"]),
+         delta=f"-{money(em['tax'])} tax ({em['tax'] / max(em['proceeds'], 1):.1%})",
+         delta_color="normal" if em["tax"] > 0 else "off",
+         help="Sell every lot today. Short-term gains taxed as income, long-term at the gains rate, "
+              "losses netted against gains.")
+    tile(t3, f"Efficient: take out {fraction:.0%}", money(ef["cash"]),
+         delta=f"-{money(ef['tax'])} tax ({ef['tax'] / max(ef['proceeds'], 1):.1%})",
+         delta_color="normal" if ef["tax"] > 0 else "off",
+         help=f"Cash in hand from raising {money(ef['proceeds'])} with the cheapest-tax lots. "
+              f"{money(w['value'] - ef['proceeds'])} stays invested.")
+    saved = ff["tax"] - ef["tax"]
+    tile(t4, "Tax saved by picking lots", money(saved),
+         delta=f"vs selling oldest first ({money(ff['tax'])} tax)", delta_color="off",
+         help="Same amount taken out, but your broker's default (first in, first out) sells the oldest, "
+              "most-grown lots first. Choose 'specific lot' when you place the sale to get this.")
+
+    chart(_tax_curve(w, fraction))
+
+    per_dollar_em = em["tax"] / max(em["proceeds"], 1)
+    per_dollar_ef = ef["tax"] / max(ef["proceeds"], 1)
+    left_tax = em["tax"] - ef["tax"]
+    notes = [
+        f"- **Emergency:** selling all {money(em['proceeds'])} costs {money(em['tax'])} "
+        f"({per_dollar_em:.1%} of it), leaving **{money(em['cash'])}** in hand.",
+        f"- **Efficient:** taking out {fraction:.0%} ({money(ef['proceeds'])}) costs {money(ef['tax'])} "
+        f"({per_dollar_ef:.1%}), leaving **{money(ef['cash'])}** in hand and "
+        f"{money(w['value'] - ef['proceeds'])} still invested. The lots left behind would cost about "
+        f"{money(max(left_tax, 0))} more tax to sell, which is why they're last.",
+    ]
+    if ef["loss_deducted"] > 0:
+        notes.append(f"- **Losses used:** the sale nets to a loss; {money(ef['loss_deducted'])} comes off "
+                     f"your other income (about {money(ef['deduction_value'])} back at filing)"
+                     + (f", and {money(ef['loss_carryforward'])} carries to next year." if
+                        ef["loss_carryforward"] > 0 else "."))
+    if w["soon_long_saving"] > 1:
+        notes.append(f"- **Waiting helps:** {money(w['soon_long_gain'])} of short-term gain turns long-term "
+                     f"within 90 days, which would save about {money(w['soon_long_saving'])} if you can wait.")
+    notes.append("- **Wash sales:** selling at a loss doesn't count if you buy the same fund within 30 "
+                 "days before or after, so pause the monthly buys around a loss sale.")
+    with st.container(border=True):
+        st.markdown("\n".join(notes))
+
+    with st.expander("Which lots each plan sells"):
+        lots = w["lots"].copy()
+        sold = dict(ef["lots"])
+        lots["efficient sells"] = [sold.get(i, 0.0) for i in lots.index]
+        st.dataframe(
+            lots[["bought", "cost", "value", "gain", "term", "tax_per_dollar", "efficient sells"]]
+            .rename(columns={"tax_per_dollar": "tax per $ sold"}),
+            column_config={
+                "bought": st.column_config.DateColumn("Bought", format="MMM YYYY"),
+                "cost": st.column_config.NumberColumn("Cost", format="$%.0f"),
+                "value": st.column_config.NumberColumn("Worth now", format="$%.0f"),
+                "gain": st.column_config.NumberColumn("Gain", format="$%.0f"),
+                "term": st.column_config.TextColumn("Held"),
+                "tax per $ sold": st.column_config.NumberColumn(format="percent"),
+                "efficient sells": st.column_config.ProgressColumn("Efficient sells", format="percent",
+                                                                   min_value=0, max_value=1),
+            }, hide_index=True, width="stretch")
 
 
 h1, h2, h3 = st.columns([5, 1, 1], vertical_alignment="bottom")

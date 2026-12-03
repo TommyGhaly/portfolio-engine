@@ -116,36 +116,170 @@ def simulation_bands(prices: pd.DataFrame, weights: pd.Series, *, years: int, in
     return bands, res.summary()
 
 
-def growth_demo(prices: pd.DataFrame, asset: str, benchmark: str, *, initial: float,
+def growth_demo(prices: pd.DataFrame, asset: str | pd.Series, benchmark: str, *, initial: float,
                 monthly: float) -> pd.DataFrame:
     """Month-by-month replay of investing in `asset` vs `benchmark`.
 
+    `asset` is one ticker, or a Series of weights by ticker (e.g. your holdings' current
+    mix). Each dollar put in is split by those weights and buys shares of each holding at
+    that day's price; nothing is ever sold or rebalanced, so winners grow into a bigger
+    share of the mix, the way an untouched brokerage account does.
+
     Regular investing (DCA): `initial` on the first month, then `monthly` at the start of
-    every month after, each buying at that day's price; gains compound because the
-    shares bought earlier keep growing. Lump sum: the same total that DCA puts in over the
-    whole period, all invested on day one. Returns one row per month (first trading day)
-    plus the last day, with values in dollars and prices as % change since the start."""
-    px = prices[[asset, benchmark]].dropna()
+    every month after; gains compound because shares bought earlier keep growing. Lump
+    sum: the same total that DCA puts in over the whole period, all invested on day one.
+    Returns one row per month (first trading day) plus the last day: values in dollars,
+    `*_price_chg` as % change since the start, and `chg:<ticker>` for each holding."""
+    w = pd.Series({asset: 1.0}) if isinstance(asset, str) else asset[asset > 0].astype(float)
+    if w.empty:
+        raise ValueError("Nothing to invest in: every weight is zero.")
+    w = w / w.sum()
+    px = prices[list(dict.fromkeys([*w.index, benchmark]))].dropna()
     if len(px) < 2:
-        raise ValueError("Not enough overlapping price history for these two tickers.")
+        raise ValueError("Not enough overlapping price history for these tickers.")
     buy_days = px.groupby(px.index.to_period("M")).head(1).index        # first trading day each month
     rows = buy_days.append(px.index[-1:]).unique()
     add = pd.Series(monthly, index=buy_days)
     add.iloc[0] = initial
-    contributed = add.reindex(px.index, fill_value=0.0).cumsum()
-    shares = {t: (add / px.loc[buy_days, t]).reindex(px.index, fill_value=0.0).cumsum() for t in px}
     total = add.sum()
+
+    def held(tickers_w: pd.Series) -> tuple[pd.Series, pd.Series]:
+        """(DCA value, lump-sum value) of buying `tickers_w` and never selling."""
+        dca = sum(((add * wt / px.loc[buy_days, t]).reindex(px.index, fill_value=0.0).cumsum() * px[t])
+                  for t, wt in tickers_w.items())
+        lump = sum(total * wt / px[t].iloc[0] * px[t] for t, wt in tickers_w.items())
+        return dca, lump
+
+    growth = px / px.iloc[0]
+    asset_dca, asset_lump = held(w)
+    bench_dca, bench_lump = held(pd.Series({benchmark: 1.0}))
     out = pd.DataFrame({
-        "contributed": contributed,
-        "asset_dca": shares[asset] * px[asset],
-        "bench_dca": shares[benchmark] * px[benchmark],
-        "asset_lump": total / px[asset].iloc[0] * px[asset],
-        "bench_lump": total / px[benchmark].iloc[0] * px[benchmark],
-        "asset_price_chg": px[asset] / px[asset].iloc[0] - 1,
-        "bench_price_chg": px[benchmark] / px[benchmark].iloc[0] - 1,
+        "contributed": add.reindex(px.index, fill_value=0.0).cumsum(),
+        "asset_dca": asset_dca, "bench_dca": bench_dca,
+        "asset_lump": asset_lump, "bench_lump": bench_lump,
+        "asset_price_chg": (growth[w.index] * w).sum(axis=1) - 1,      # $1 split by weights, held
+        "bench_price_chg": growth[benchmark] - 1,
+        **{f"chg:{t}": growth[t] - 1 for t in w.index},
     }).loc[rows]
-    out.attrs.update(total=float(total), asset=asset, benchmark=benchmark)
+    out.attrs.update(total=float(total), asset=asset if isinstance(asset, str) else "Your holdings",
+                     benchmark=benchmark, weights=w)
     return out
+
+
+@dataclass(frozen=True)
+class TaxRates:
+    """Marginal rates on realised gains. Short-term (held one year or less) is taxed like wages;
+    long-term at the lower capital-gains rate; state tax applies to both. Up to `loss_offset`
+    of net loss a year can be deducted against ordinary income, the rest carries forward."""
+    ordinary: float = 0.24
+    long_term: float = 0.15
+    state: float = 0.05
+    loss_offset: float = 3000.0
+
+    @property
+    def st(self) -> float:
+        return self.ordinary + self.state
+
+    @property
+    def lt(self) -> float:
+        return self.long_term + self.state
+
+
+def dca_lots(px: pd.Series, *, initial: float, monthly: float) -> pd.DataFrame:
+    """One tax lot per monthly buy, matching growth_demo's schedule: `initial` on the first
+    trading day, then `monthly` on the first trading day of every month after."""
+    px = px.dropna()
+    buy_days = px.groupby(px.index.to_period("M")).head(1).index
+    cost = pd.Series(monthly, index=buy_days, dtype=float)
+    cost.iloc[0] = initial
+    cost = cost[cost > 0]
+    return pd.DataFrame({"bought": cost.index, "cost": cost.values,
+                         "shares": (cost / px.loc[cost.index]).values})
+
+
+def value_lots(lots: pd.DataFrame, price: float, as_of: pd.Timestamp, rates: TaxRates) -> pd.DataFrame:
+    """Each lot's value, gain, holding term and the tax it would cost per dollar raised."""
+    out = lots.copy()
+    out["value"] = out["shares"] * price
+    out["gain"] = out["value"] - out["cost"]
+    long = as_of > out["bought"] + pd.DateOffset(years=1)          # held more than one year
+    out["term"] = np.where(long, "long", "short")
+    out["rate"] = np.where(long, rates.lt, rates.st)
+    out["tax_per_dollar"] = np.where(out["value"] > 0, out["rate"] * out["gain"] / out["value"], 0.0)
+    out["turns_long"] = out["bought"] + pd.DateOffset(years=1) + pd.Timedelta(days=1)
+    return out
+
+
+def capital_gains_tax(st_gain: float, lt_gain: float, rates: TaxRates) -> dict:
+    """US-style netting: short- and long-term are netted within, then across. A net loss
+    owes nothing now; up to `loss_offset` of it is deducted against other income (a refund
+    at filing time) and the rest carries forward to future years."""
+    if st_gain < 0 < lt_gain:
+        lt_gain, st_gain = max(lt_gain + st_gain, 0.0), min(st_gain + lt_gain, 0.0)
+    elif lt_gain < 0 < st_gain:
+        st_gain, lt_gain = max(st_gain + lt_gain, 0.0), min(lt_gain + st_gain, 0.0)
+    tax = max(st_gain, 0.0) * rates.st + max(lt_gain, 0.0) * rates.lt
+    net_loss = -min(st_gain, 0.0) - min(lt_gain, 0.0)
+    deduct = min(net_loss, rates.loss_offset)
+    return {"tax": tax, "loss_deducted": deduct, "loss_carryforward": net_loss - deduct,
+            "deduction_value": deduct * rates.st}
+
+
+def sell_lots(lots: pd.DataFrame, amount: float, order: str, rates: TaxRates) -> dict:
+    """Sell lots in the given order until `amount` of proceeds is raised (the last lot partly).
+    order: "fifo" (oldest first, the usual broker default) or "tax" (lowest tax per dollar
+    first: losses, then small long-term gains, short-term winners last)."""
+    if order == "tax":
+        ranked = lots.sort_values(["tax_per_dollar", "bought"])
+    elif order == "fifo":
+        ranked = lots.sort_values("bought")
+    else:
+        raise ValueError(f"unknown order {order!r}")
+    left = min(amount, float(lots["value"].sum()))
+    st = lt = sold = 0.0
+    picked = []
+    for i, lot in ranked.iterrows():
+        if left <= 1e-9:
+            break
+        frac = 1.0 if lot["value"] <= left else left / lot["value"]
+        g = lot["gain"] * frac
+        st, lt = (st + g, lt) if lot["term"] == "short" else (st, lt + g)
+        sold += lot["value"] * frac
+        left -= lot["value"] * frac
+        picked.append((i, frac))
+    tax = capital_gains_tax(st, lt, rates)
+    return {"proceeds": sold, "st_gain": st, "lt_gain": lt, **tax, "cash": sold - tax["tax"],
+            "lots": picked}
+
+
+def withdraw_analysis(px: pd.Series, *, initial: float, monthly: float, rates: TaxRates,
+                      fraction: float, as_of: pd.Timestamp | None = None) -> dict:
+    """Two ways to pull money out of the DCA account at `as_of` (default: the last day).
+
+    emergency: sell every lot today, oldest first. Shows what actually lands in your hand.
+    efficient: raise `fraction` of the account's value by picking the cheapest lots to sell
+               (losses first to offset gains, long-term before short-term), leaving the
+               lots that would cost the most tax still invested.
+    Also returns a cash-on-hand curve for every withdrawal size under both orders, and how
+    much short-term gain turns long-term within 90 days (waiting is the other tax lever)."""
+    px = px.dropna()
+    as_of = px.index[-1] if as_of is None else as_of
+    lots = value_lots(dca_lots(px[:as_of], initial=initial, monthly=monthly),
+                      float(px[:as_of].iloc[-1]), as_of, rates)
+    total = float(lots["value"].sum())
+    emergency = sell_lots(lots, total, "fifo", rates)
+    efficient = sell_lots(lots, fraction * total, "tax", rates)
+    fifo_same = sell_lots(lots, fraction * total, "fifo", rates)
+    fracs = np.linspace(0, 1, 51)
+    curve = pd.DataFrame([{"fraction": f,
+                           "tax_aware": sell_lots(lots, f * total, "tax", rates)["tax"],
+                           "fifo": sell_lots(lots, f * total, "fifo", rates)["tax"]} for f in fracs])
+    soon = lots[(lots["term"] == "short") & (lots["gain"] > 0)
+                & (lots["turns_long"] <= as_of + pd.Timedelta(days=90))]
+    return {"as_of": as_of, "value": total, "basis": float(lots["cost"].sum()), "lots": lots,
+            "emergency": emergency, "efficient": efficient, "fifo_same": fifo_same, "curve": curve,
+            "soon_long_gain": float(soon["gain"].sum()),
+            "soon_long_saving": float(soon["gain"].sum() * (rates.st - rates.lt))}
 
 
 def signal_quality(prices: pd.DataFrame, horizon: int = 21, window: int = 63,
