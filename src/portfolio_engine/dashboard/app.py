@@ -1941,6 +1941,138 @@ def contribute_tab() -> None:
                  hide_index=True, width="stretch")
 
 
+# ---------------------------------------------------------------- demo tab
+
+def _growth_animation(g: pd.DataFrame, a: str, b: str, speed_ms: int) -> go.Figure:
+    """Two stacked panels replayed month by month with a Play button: price change on top,
+    account dollars below. All animation runs in the browser (Plotly frames), so pressing
+    Play never triggers a Streamlit rerun."""
+    from plotly.subplots import make_subplots
+    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.38, 0.62], vertical_spacing=0.09,
+                        subplot_titles=("Price change since the start", "What your account is worth"))
+    lines = [  # (column, label, color, dash, row, y-format)
+        ("asset_price_chg", f"{a} price", SERIES[0], "solid", 1, "%{y:+.1%}"),
+        ("bench_price_chg", f"{b} price", SERIES[1], "solid", 1, "%{y:+.1%}"),
+        ("contributed", "Put in (your money)", NEUTRAL, "solid", 2, "%{y:$,.0f}"),
+        ("asset_dca", f"{a}, invested monthly", SERIES[0], "solid", 2, "%{y:$,.0f}"),
+        ("bench_dca", f"{b}, invested monthly", SERIES[1], "solid", 2, "%{y:$,.0f}"),
+        ("asset_lump", f"{a}, all on day one", SERIES[0], "dot", 2, "%{y:$,.0f}"),
+        ("bench_lump", f"{b}, all on day one", SERIES[1], "dot", 2, "%{y:$,.0f}"),
+    ]
+    first = g.iloc[:1]
+    for col, label, color, dash, row, fmt in lines:
+        put_in = col == "contributed"
+        fig.add_scatter(x=first.index, y=first[col], name=label, mode="lines", row=row, col=1,
+                        line=dict(color=color, width=1.5 if put_in else 2.2, dash=dash,
+                                  shape="hv" if put_in else "linear"),
+                        fill="tozeroy" if put_in else None,
+                        fillcolor="rgba(150,150,140,0.12)" if put_in else None,
+                        hovertemplate=f"{label}: {fmt}<extra></extra>")
+
+    def headline(r) -> str:
+        return (f"<b>{r.name:%b %Y}</b> · put in {money(r['contributed'])} · {a} {money(r['asset_dca'])} "
+                f"· {b} {money(r['bench_dca'])}")
+
+    frames, steps = [], []
+    for k in range(1, len(g) + 1):
+        upto = g.iloc[:k]
+        frames.append(go.Frame(name=str(k), data=[go.Scatter(x=upto.index, y=upto[c]) for c, *_ in lines],
+                               layout=dict(title_text=headline(upto.iloc[-1]))))
+        when = upto.index[-1]
+        steps.append(dict(method="animate", label=f"{when:%Y}" if when.month == 1 else "",
+                          args=[[str(k)], dict(mode="immediate", frame=dict(duration=0, redraw=True),
+                                               transition=dict(duration=0))]))
+    fig.frames = frames
+    play = dict(frame=dict(duration=speed_ms, redraw=True), transition=dict(duration=0),
+                fromcurrent=True, mode="immediate")
+    fig.update_layout(
+        title_text=headline(g.iloc[0]), hovermode="x unified",
+        updatemenus=[dict(type="buttons", direction="left", x=0, y=-0.1, xanchor="left", yanchor="top",
+                          pad=dict(r=8, t=0), showactive=False,
+                          buttons=[dict(label="▶ Play", method="animate", args=[None, play]),
+                                   dict(label="❚❚ Pause", method="animate",
+                                        args=[[None], dict(mode="immediate", frame=dict(duration=0))])])],
+        sliders=[dict(active=0, steps=steps, x=0.17, len=0.83, y=-0.085, yanchor="top",
+                      currentvalue=dict(visible=False), pad=dict(t=0), ticklen=0, tickcolor="rgba(0,0,0,0)",
+                      font=dict(size=10))],
+    )
+    style(fig, height=700)
+    fig.update_layout(legend=dict(y=-0.2), margin=dict(b=60))
+    # Fix the axes to the full history so the lines draw into a still frame instead of rescaling.
+    pad = (g.index[-1] - g.index[0]) * 0.01
+    fig.update_xaxes(range=[g.index[0] - pad, g.index[-1] + pad])
+    p = g[["asset_price_chg", "bench_price_chg"]]
+    lo, hi = float(p.min().min()), float(p.max().max())
+    fig.update_yaxes(range=[lo - 0.05 * (hi - lo), hi + 0.05 * (hi - lo)], tickformat=".0%", row=1, col=1)
+    fig.add_hline(y=0, line=dict(color=NEUTRAL, width=1), row=1, col=1)
+    dollars = g.drop(columns=["asset_price_chg", "bench_price_chg"])
+    fig.update_yaxes(range=[0, float(dollars.max().max()) * 1.05], tickformat="$,.0f", row=2, col=1)
+    return fig
+
+
+def demo_tab() -> None:
+    st.caption("Replays history month by month: how the price moved against a benchmark, what you put in, "
+               "what regular investing compounded into, and what the same total would have done if "
+               "invested all on day one. Past data, not a forecast or advice.")
+    with st.container(border=True):
+        c1, c2, c3, c4, c5, c6 = st.columns([1, 1, 1, 1, 1, 1])
+        asset = c1.text_input("Invest in", "QQQ", key="demo_asset").strip().upper()
+        bench = c2.text_input("Benchmark", "SPY", key="demo_bench").strip().upper()
+        start = c3.date_input("Start", pd.Timestamp("2015-01-01"), min_value=pd.Timestamp("1995-01-01"),
+                              max_value=pd.Timestamp.today() - pd.Timedelta(days=90), key="demo_start")
+        initial = c4.number_input("Starting amount ($)", 0.0, 1e8, 1000.0, 100.0, key="demo_initial")
+        monthly = c5.number_input("Then each month ($)", 0.0, 1e7, 200.0, 25.0, key="demo_monthly")
+        speed = c6.select_slider("Play speed", ["Slow", "Normal", "Fast"], value="Normal", key="demo_speed")
+        offline = st.toggle("Use offline sample data", value=False, key="demo_offline",
+                            help="Made-up prices (no download) for trying the demo without internet.")
+    if not asset or not bench or asset == bench:
+        st.info("Pick two different tickers.")
+        return
+    if initial + monthly <= 0:
+        st.info("Put in a starting amount or a monthly amount.")
+        return
+    try:
+        if offline:
+            px = synthetic_prices(2, n_days=252 * 10, seed=7, start=str(start))
+            px.columns = [asset, bench]
+        else:
+            px = load_prices((asset, bench), str(start), 0)
+        g = V.growth_demo(px, asset, bench, initial=initial, monthly=monthly)
+    except (DataError, ImportError, ValueError) as e:
+        st.error(str(e))
+        return
+
+    end, total = g.iloc[-1], g.attrs["total"]
+    t1, t2, t3, t4 = st.columns(4)
+    tile(t1, "You put in", money(total), help=f"{money(initial)} to start + {money(monthly)} × "
+                                              f"{round((total - initial) / monthly) if monthly else 0} months")
+    for t, col, tk in [(t2, "asset_dca", asset), (t3, "bench_dca", bench)]:
+        tile(t, f"{tk}, invested monthly", money(end[col]), delta=f"{end[col] / total - 1:+.0%} on your money")
+    lump_gap = end["asset_lump"] - end["asset_dca"]
+    tile(t4, f"{asset}, all on day one", money(end["asset_lump"]),
+         delta=f"{'+' if lump_gap >= 0 else '−'}{money(abs(lump_gap))} vs monthly",
+         help="The same total, invested on the first day instead of spread out. Usually ahead when "
+              "prices rose, because every dollar had longer to compound.")
+
+    ms = {"Slow": 220, "Normal": 110, "Fast": 45}[speed]
+    chart(_growth_animation(g, asset, bench, ms))
+
+    years = (g.index[-1] - g.index[0]).days / 365.25
+    better = asset if end["asset_dca"] >= end["bench_dca"] else bench
+    with st.container(border=True):
+        st.markdown(
+            f"- **Price:** {asset} {end['asset_price_chg']:+.0%} vs {bench} {end['bench_price_chg']:+.0%} "
+            f"over {years:.1f} years.\n"
+            f"- **Compounding:** you put in {money(total)}; investing monthly turned it into "
+            f"{money(end['asset_dca'])} in {asset} and {money(end['bench_dca'])} in {bench}. "
+            f"{better} came out ahead by {money(abs(end['asset_dca'] - end['bench_dca']))}.\n"
+            f"- **Lump sum vs monthly:** all on day one would have ended at {money(end['asset_lump'])} in "
+            f"{asset} ({'+' if lump_gap >= 0 else '−'}{money(abs(lump_gap))}) and {money(end['bench_lump'])} "
+            f"in {bench} ({'+' if end['bench_lump'] >= end['bench_dca'] else '−'}"
+            f"{money(abs(end['bench_lump'] - end['bench_dca']))}). Lump sum assumes you had the whole "
+            f"{money(total)} on day one; monthly investing is what most people can actually do.")
+
+
 h1, h2, h3 = st.columns([5, 1, 1], vertical_alignment="bottom")
 h1.title("Portfolio Engine")
 h2.toggle("Live prices", value=True, key="live_on",
@@ -1949,8 +2081,8 @@ h3.selectbox("Refresh every", [15, 30, 60, 300], index=1, key="live_every",
              format_func=lambda s: f"{s}s" if s < 60 else f"{s // 60} min",
              disabled=not st.session_state.get("live_on", True))
 st.caption("Local and view-only. Runs on 127.0.0.1; there is no button that places orders.")
-tab_m, tab_r, tab_k, tab_e, tab_s, tab_c, tab_a = st.tabs(["Market", "Research", "Holdings risk", "Exposure",
-                                                           "Sector stress", "Contribute", "Account"])
+tab_m, tab_r, tab_k, tab_e, tab_s, tab_c, tab_d, tab_a = st.tabs(
+    ["Market", "Research", "Holdings risk", "Exposure", "Sector stress", "Contribute", "Demo", "Account"])
 with tab_m:
     market_tab()
 with tab_r:
@@ -1963,5 +2095,7 @@ with tab_s:
     stress_tab()
 with tab_c:
     contribute_tab()
+with tab_d:
+    demo_tab()
 with tab_a:
     account_tab()

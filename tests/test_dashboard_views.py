@@ -201,3 +201,16 @@ def test_diversification_tradeoff_columns(prices):
     cost = row["return cost per 0.1 beta"]
     assert cost == pytest.approx(-row["return change"] / -row["beta change"] * 0.1)
     assert "return cost per 0.1 beta" in dv.candidates.attrs["sort options"]
+
+
+def test_growth_demo_dca_vs_lump(prices):
+    a, b = prices.columns[:2]
+    g = V.growth_demo(prices, a, b, initial=1000, monthly=100)
+    months = prices.index.to_period("M").nunique()
+    assert g["contributed"].iloc[-1] == pytest.approx(1000 + 100 * (months - 1)) == g.attrs["total"]
+    assert g["asset_dca"].iloc[0] == pytest.approx(1000)          # first buy is worth what it cost
+    assert g["asset_lump"].iloc[0] == pytest.approx(g.attrs["total"])
+    end = prices.iloc[-1] / prices.iloc[0]
+    assert g["asset_lump"].iloc[-1] == pytest.approx(g.attrs["total"] * end[a])
+    assert g["bench_price_chg"].iloc[-1] == pytest.approx(end[b] - 1)
+    assert g.index.is_monotonic_increasing and g.index[-1] == prices.index[-1]

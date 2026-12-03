@@ -116,6 +116,38 @@ def simulation_bands(prices: pd.DataFrame, weights: pd.Series, *, years: int, in
     return bands, res.summary()
 
 
+def growth_demo(prices: pd.DataFrame, asset: str, benchmark: str, *, initial: float,
+                monthly: float) -> pd.DataFrame:
+    """Month-by-month replay of investing in `asset` vs `benchmark`.
+
+    Regular investing (DCA): `initial` on the first month, then `monthly` at the start of
+    every month after, each buying at that day's price; gains compound because the
+    shares bought earlier keep growing. Lump sum: the same total that DCA puts in over the
+    whole period, all invested on day one. Returns one row per month (first trading day)
+    plus the last day, with values in dollars and prices as % change since the start."""
+    px = prices[[asset, benchmark]].dropna()
+    if len(px) < 2:
+        raise ValueError("Not enough overlapping price history for these two tickers.")
+    buy_days = px.groupby(px.index.to_period("M")).head(1).index        # first trading day each month
+    rows = buy_days.append(px.index[-1:]).unique()
+    add = pd.Series(monthly, index=buy_days)
+    add.iloc[0] = initial
+    contributed = add.reindex(px.index, fill_value=0.0).cumsum()
+    shares = {t: (add / px.loc[buy_days, t]).reindex(px.index, fill_value=0.0).cumsum() for t in px}
+    total = add.sum()
+    out = pd.DataFrame({
+        "contributed": contributed,
+        "asset_dca": shares[asset] * px[asset],
+        "bench_dca": shares[benchmark] * px[benchmark],
+        "asset_lump": total / px[asset].iloc[0] * px[asset],
+        "bench_lump": total / px[benchmark].iloc[0] * px[benchmark],
+        "asset_price_chg": px[asset] / px[asset].iloc[0] - 1,
+        "bench_price_chg": px[benchmark] / px[benchmark].iloc[0] - 1,
+    }).loc[rows]
+    out.attrs.update(total=float(total), asset=asset, benchmark=benchmark)
+    return out
+
+
 def signal_quality(prices: pd.DataFrame, horizon: int = 21, window: int = 63,
                    step: int = 5) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Rolling information coefficient per signal, and a summary table.
