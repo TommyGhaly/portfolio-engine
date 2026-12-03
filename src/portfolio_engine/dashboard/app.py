@@ -2091,7 +2091,7 @@ def _growth_animation(g: pd.DataFrame, a: str, b: str, speed_ms: int) -> go.Figu
     from plotly.subplots import make_subplots
     fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.38, 0.62], vertical_spacing=0.09,
                         subplot_titles=("Price change since the start", "What your account is worth"))
-    holdings = [c for c in g.columns if c.startswith("chg:")]
+    holdings = [c for c in g.columns if c.startswith("chg:") and c[4:] != b]   # benchmark has its own line
     if len(holdings) < 2:                 # a single ticker is already the main line
         holdings = []
     show_each = len(holdings) <= 5
@@ -2182,11 +2182,15 @@ def demo_holdings_mix(bench: str, start: pd.Timestamp, offline: bool):
     left_share = 1 - keep.sum() / vals.sum()
     st.caption("Your mix today, replayed from the start date: " + " · ".join(
         f"**{t}** {x:.0%}" for t, x in w.sort_values(ascending=False).items())
-        + ". Uses today's split for every buy, not what you actually bought when; cash isn't included.")
+        + ". Uses today's split for every buy, not what you actually bought when; cash isn't included. "
+          "This flatters the past: what's big in your account today is often big because it already grew.")
     if late or out:
         bits = [f"{t} (trading since {d:%b %Y})" for t, d in sorted(late.items(), key=lambda kv: kv[1])]
         bits += [f"{t} (no price data)" for t in out]
-        hint = f" Start on {max(late.values()):%b %Y} or later to include them all." if late else ""
+        latest_ok = pd.Timestamp.today() - pd.Timedelta(days=90)          # the Start picker's limit
+        need = max(late.values()) if late else None
+        hint = ("" if need is None else f" Start on {need:%b %Y} or later to include them all."
+                if need <= latest_ok else " The newest is too recent to replay yet.")
         st.caption(f"Left out, {left_share:.0%} of your holdings by value: {', '.join(bits)}. "
                    f"The rest is scaled up to 100%.{hint}")
     return w, px
@@ -2259,25 +2263,26 @@ def demo_tab() -> None:
     chart(_growth_animation(g, asset, bench, ms))
 
     years = (g.index[-1] - g.index[0]).days / 365.25
+    a_in = "your holdings" if mode == "My holdings" else asset      # mid-sentence name
     better = asset if end["asset_dca"] >= end["bench_dca"] else bench
     with st.container(border=True):
         st.markdown(
             f"- **Price:** {asset} {end['asset_price_chg']:+.0%} vs {bench} {end['bench_price_chg']:+.0%} "
             f"over {years:.1f} years.\n"
             f"- **Compounding:** you put in {money(total)}; investing monthly turned it into "
-            f"{money(end['asset_dca'])} in {asset} and {money(end['bench_dca'])} in {bench}. "
+            f"{money(end['asset_dca'])} in {a_in} and {money(end['bench_dca'])} in {bench}. "
             f"{better} came out ahead by {money(abs(end['asset_dca'] - end['bench_dca']))}.\n"
             f"- **Lump sum vs monthly:** all on day one would have ended at {money(end['asset_lump'])} in "
-            f"{asset} ({'+' if lump_gap >= 0 else '−'}{money(abs(lump_gap))}) and {money(end['bench_lump'])} "
+            f"{a_in} ({'+' if lump_gap >= 0 else '−'}{money(abs(lump_gap))}) and {money(end['bench_lump'])} "
             f"in {bench} ({'+' if end['bench_lump'] >= end['bench_dca'] else '−'}"
             f"{money(abs(end['bench_lump'] - end['bench_dca']))}). Lump sum assumes you had the whole "
             f"{money(total)} on day one; monthly investing is what most people can actually do.")
 
     # Tax lots are per security: offer the benchmark, or each holding at its share of every buy.
-    w = g.attrs["weights"]
+    w = g.attrs["weights"].sort_values(ascending=False)
     choices = {t if len(w) == 1 else f"{t} ({wt:.0%} of each buy)": (t, initial * wt, monthly * wt)
                for t, wt in w.items()}
-    choices.setdefault(bench, (bench, initial, monthly))
+    choices[bench if len(w) == 1 else f"{bench} (benchmark, all of each buy)"] = (bench, initial, monthly)
     withdraw_section(px, choices)
 
 
