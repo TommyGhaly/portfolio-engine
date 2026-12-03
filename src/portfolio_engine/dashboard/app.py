@@ -453,6 +453,7 @@ def research_tab() -> None:
 
     if mine:
         diversify_section(snap)
+        sell_timing_section(snap)
 
     # --- allocation for one method
     st.markdown("##### What a strategy would hold today")
@@ -750,6 +751,147 @@ def diversify_section(snap) -> None:
                  })
     st.caption(f"All measured over the same {years}-year window with interest and dividends included. "
                "A fund's past return in one window says little about the next one.")
+
+
+# ---------------------------------------------------------------- sell timing
+
+@st.cache_data(show_spinner="Checking sell timing…", ttl=3600)
+def cached_sell_timing(symbols: tuple[str, ...], years: int, rules: tuple, cash_yield: float, cost_bps: float):
+    from portfolio_engine.research.timing import Rule
+    start = f"{pd.Timestamp.today().year - years - 2}-01-01"        # extra year warms up the averages
+    prices, missing = V.fetch_holdings_prices(list(symbols), "SPY", start)
+    v = V.sell_timing_view(prices, list(symbols), years=years, rules=[Rule(*r) for r in rules],
+                           cash_yield=cash_yield, cost_bps=cost_bps)
+    v.excluded = sorted(set(v.excluded) | (set(missing) & set(symbols)))
+    return v
+
+
+def _out_spans(pos: pd.Series) -> list[tuple]:
+    """(first, last) dates of each stretch spent in cash."""
+    out = pos.eq(0)
+    grp = (out != out.shift()).cumsum()
+    return [(g.index[0], g.index[-1]) for _, g in pos[out].groupby(grp[out])]
+
+
+def sell_timing_section(snap) -> None:
+    from portfolio_engine.research import timing as T
+    st.markdown("##### If you didn't hold everything: when would selling have paid?")
+    st.caption("Two different questions. **Hindsight** finds the best day to have sold, which you can "
+               "only know afterwards. **Sell rules** are rules you could have followed at the time, "
+               "using only prices up to each day. Taxes on gains aren't included, which makes selling look "
+               "better than it was. It's analysis of past data, not a recommendation, and I'm not a "
+               "licensed advisor.")
+    c1, c2, c3, c4, c5 = st.columns(5)
+    years = c1.selectbox("Look back", [1, 3, 5, 10], index=2, format_func=lambda y: f"{y} years", key="timing_years")
+    ma = c2.selectbox("Average for the trend rule", [50, 100, 200], index=2,
+                      format_func=lambda n: f"{n} days", key="st_ma",
+                      help="Sell when the price closes below its average over this many days; buy back "
+                           "when it closes above.")
+    stop = c3.slider("Sell after a drop from the high of", 10, 40, 20, 5, format="%d%%", key="st_stop",
+                     help="Trailing stop: sell once the price falls this far from its highest close since "
+                          "buying. Buy back after a 10% bounce off the lowest close since selling.")
+    cash_pct = c4.number_input("Interest on cash while out (%/yr)", 0.0, 10.0, 0.0, 0.5, key="timing_cash",
+                               help="What the money earns while a rule has it out of the market.")
+    cost_pct = c5.number_input("Cost per sale or buy (%)", 0.0, 1.0, 0.05, 0.01, format="%.2f", key="st_cost",
+                               help="Spread and slippage charged on each switch in or out.")
+    syms = tuple(sorted({V._price_symbol(p.instrument) for p in snap.positions.values()
+                         if p.instrument.asset_type.value == "STK"}))
+    rules = (("ma", ma), ("trail", 200, stop / 100, 0.10))
+    try:
+        v = cached_sell_timing(syms, years, rules, cash_pct / 100, cost_pct * 100)
+    except (DataError, ValueError) as e:
+        st.error(str(e))
+        return
+    rule_objs = [T.Rule(*r) for r in rules]
+    h = v.hindsight.copy()
+    for col in ("held", "sold at peak", "now vs peak", "left on table", "best round trip"):
+        h[col] = h[col].astype(float)
+    tab = v.rules
+    piv = tab.pivot(index="symbol", columns="strategy", values="return")
+    best_rule = piv.idxmax(axis=1)
+    beat = [(s, b) for s, b in best_rule.items() if b != "Never sell"
+            and piv.loc[s, b] > piv.loc[s, "Never sell"] + 1e-9]
+    worst = h.sort_values("now vs peak").iloc[0]
+
+    with st.container(border=True):
+        lines = [
+            f"- From {v.start:%b %d, %Y} to {v.end:%b %d, %Y}. **{worst.symbol}** is furthest below its "
+            f"high: {worst['now vs peak']:.1%} since {worst['peak date']:%b %d, %Y}. Selling that day would "
+            f"have kept {worst['left on table']:.0%} more than holding to today.",
+            f"- **Holding was within 5% of its best sell price** for "
+            + (", ".join(h.loc[h["now vs peak"] >= -0.05, "symbol"]) or "none of your holdings") + ".",
+            f"- **A sell rule beat never selling** for "
+            + (", ".join(f"{s} ({b.lower()}, {piv.loc[s, b] - piv.loc[s, 'Never sell']:+.0%})" for s, b in beat)
+               if beat else "none of your holdings")
+            + f" out of {len(piv)}.",
+        ]
+        if v.excluded:
+            lines.append(f"- Left out (no prices or under {years} year{'s' * (years > 1)} of history): {', '.join(v.excluded)}.")
+        st.markdown("\n".join(lines))
+
+    st.markdown("**Hindsight: the best day to have sold**")
+    st.dataframe(
+        h[["symbol", "held", "peak date", "sold at peak", "now vs peak", "best buy", "best sell",
+           "best round trip"]].rename(columns={"held": "held to today", "sold at peak": "if sold at peak",
+                                               "best round trip": "best buy→sell"})
+        .style.format({"held to today": "{:+.1%}", "if sold at peak": "{:+.1%}", "now vs peak": "{:.1%}",
+                       "best buy→sell": "{:+.0%}", "peak date": "{:%Y-%m-%d}", "best buy": "{:%Y-%m-%d}",
+                       "best sell": "{:%Y-%m-%d}"}),
+        hide_index=True, width="stretch", column_config={
+            "now vs peak": st.column_config.Column(help="How far today's price is below the window's high."),
+            "best buy→sell": st.column_config.Column(
+                help="The single best buy-then-sell in the window: the most timing could ever have earned."),
+        })
+
+    left, right = st.columns([3, 2])
+    pick = left.selectbox("Show a holding", list(h.symbol), index=list(h.symbol).index(worst.symbol),
+                          key="st_pick")
+    rule_pick = left.radio("Shade the days this rule was out of the market", [r.label for r in rule_objs],
+                           horizontal=True, key="st_rule")
+    s = v.prices[pick].dropna()
+    win = s.loc[v.start:]
+    row = h.set_index("symbol").loc[pick]
+    pos = T.rule_in_market(s, next(r for r in rule_objs if r.label == rule_pick), v.start)
+    fig = go.Figure()
+    for a, b in _out_spans(pos):
+        fig.add_vrect(x0=a, x1=b, fillcolor=BAND[0], line_width=0, layer="below")
+    fig.add_scatter(x=win.index, y=win, mode="lines", line=dict(width=2, color=SERIES[0]), name=pick,
+                    hovertemplate="%{x|%b %d, %Y}: %{y:$,.2f}<extra></extra>")
+    for label, d, color in (("Best buy", row["best buy"], SERIES[2]), ("Best sell", row["best sell"], SERIES[1]),
+                            ("High", row["peak date"], SERIES[1])):
+        if label == "High" and d == row["best sell"]:
+            continue
+        fig.add_scatter(x=[d], y=[win.loc[d]], mode="markers+text", text=[label], textposition="top center",
+                        marker=dict(size=11, color=color, line=dict(width=2, color=PAGE)), showlegend=False,
+                        hovertemplate=f"{label}: %{{x|%b %d, %Y}} · %{{y:$,.2f}}<extra></extra>")
+    fig.update_layout(title=f"{pick} price · shaded = {rule_pick.lower()} rule in cash", showlegend=False)
+    chart(style(fig, height=400).update_yaxes(tickformat="$,.0f"), left)
+
+    vs = tab[tab.strategy != "Never sell"]
+    fig = go.Figure()
+    for i, r in enumerate(rule_objs):
+        d = vs[vs.strategy == r.label]
+        fig.add_bar(y=d["symbol"], x=d["vs never sell"], orientation="h", name=r.label,
+                    marker_color=SERIES[i + 1],
+                    hovertemplate=f"{r.label} · %{{y}}: %{{x:+.1%}} vs. never selling<extra></extra>")
+    fig.add_vline(x=0, line=dict(color=NEUTRAL, width=1))
+    fig.update_layout(title="Sell rules vs. never selling (right = rule did better)", barmode="group",
+                      bargap=0.3, legend=dict(orientation="h", y=-0.15))
+    style(fig, height=400 + 20 * max(0, len(piv) - 6))
+    fig.update_xaxes(tickformat="+.0%")
+    fig.update_yaxes(type="category", autorange="reversed", showgrid=False)
+    chart(fig, right)
+
+    with st.expander("Every rule, every holding"):
+        st.dataframe(tab.rename(columns={"return": "total return", "yearly": "yearly return"}).style.format(
+            {"total return": "{:+.1%}", "yearly return": "{:+.1%}", "worst drop": "{:.1%}",
+             "vs never sell": "{:+.1%}", "time invested": "{:.0%}"}),
+            hide_index=True, width="stretch", column_config={
+                "trades": st.column_config.Column(help="Switches in or out of the market."),
+                "time invested": st.column_config.Column(help="Share of days the rule held the position."),
+            })
+    st.caption("Rules decide at each close and trade the next day. Every holding starts the window invested. "
+               "One window and a handful of holdings is a small sample: a rule that worked here can fail next time.")
 
 
 # ---------------------------------------------------------------- account tab

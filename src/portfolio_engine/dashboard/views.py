@@ -590,3 +590,40 @@ def stress_view(snap: Snapshot, prices: pd.DataFrame, *, lookback: int = 756,
     return StressView(rets, weights, invested / share, sectors, market,
                       S.sensitivity(port, sectors, market), S.specific_risk(rets, sectors, market),
                       excluded, share, rets.index[0], rets.index[-1])
+
+
+# ------------------------------------------------------------------ sell timing
+
+@dataclass
+class SellTimingView:
+    hindsight: pd.DataFrame         # one row per holding: research.timing.best_exit
+    rules: pd.DataFrame             # research.timing.rule_table, plus "vs never sell"
+    prices: pd.DataFrame            # full history (includes warm-up before `start`)
+    start: pd.Timestamp
+    end: pd.Timestamp
+    excluded: list[str]             # holdings with no price data or too little history
+
+
+def sell_timing_view(prices: pd.DataFrame, symbols: list[str], *, years: int, rules,
+                     cash_yield: float = 0.0, cost_bps: float = 0.0) -> SellTimingView:
+    """Hindsight best exits and rule-based selling for each holding over the last `years`.
+    A holding needs prices on (or within a week of) the window start to be included, so
+    every row covers the same period."""
+    from ..research import timing as T
+    end = prices.index[-1]
+    start = end - pd.DateOffset(years=years)
+    keep, excluded = [], []
+    for s in symbols:
+        col = prices[s].dropna() if s in prices.columns else pd.Series(dtype=float)
+        ok = not col.empty and col.index[0] <= start + pd.Timedelta(days=7) and col.loc[start:].size > 20
+        (keep if ok else excluded).append(s)
+    if not keep:
+        raise ValueError(f"none of your holdings have {years} years of prices")
+    px = prices[keep]
+    start = px.loc[start:].index[0]
+    hind = pd.DataFrame({s: T.best_exit(px[s].loc[start:]) for s in keep}).T
+    hind.index.name = "symbol"
+    tab = T.rule_table(px, list(rules), start, cash_yield=cash_yield, cost_bps=cost_bps)
+    held = tab[tab.strategy == "Never sell"].set_index("symbol")["return"]
+    tab["vs never sell"] = tab["return"] - tab["symbol"].map(held)
+    return SellTimingView(hind.reset_index(), tab, px, start, end, excluded)
