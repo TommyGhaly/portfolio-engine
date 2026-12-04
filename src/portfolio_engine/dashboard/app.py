@@ -2094,15 +2094,6 @@ def _short_money(x: float) -> str:
             else f"${x:,.0f}")
 
 
-def _spread(ys: list[float], gap: float) -> list[float]:
-    """Nudge label heights apart so stacked line-end labels don't overprint (order kept)."""
-    order = sorted(range(len(ys)), key=lambda i: ys[i])
-    out = list(ys)
-    for prev, cur in zip(order, order[1:]):
-        out[cur] = max(out[cur], out[prev] + gap)
-    return out
-
-
 def _log_ticks(lo: float, hi: float, fmt, offset: float = 0.0) -> tuple[list[float], list[str]]:
     """Round-number ticks for a log axis spanning lo..hi, about 4 to 7 of them: 1-2-5 steps
     over a short range, 1-3 or powers of ten over a long one. offset=1 is for growth
@@ -2125,16 +2116,20 @@ def _pct_tick(growth: float) -> str:
     return "0%" if abs(chg) < 1e-9 else f"{chg:+,.0%}"
 
 
-# The replay's controls: Plotly's built-in buttons and slider can barely be styled, so the
-# player bar is a small HTML page of its own (st.iframe). Its iframe is same-origin with the
-# dashboard, so it finds the chart on the page and steps it with Plotly.animate: no rerun,
-# speed changes take effect on the next month, and the scrubber jumps anywhere.
-PLAYER_HTML = """<!doctype html><html><head><meta charset="utf-8"><style>
+# The replay: Plotly's frame animation can only jump a whole month at a time (and its
+# buttons barely style), so the chart is drawn once by Python and animated by a player bar
+# of its own (st.iframe, same-origin with the dashboard). The player runs a 60fps loop:
+# each screen frame it slides every visible line to the current fractional month, eases the
+# value axes toward the range of what's visible so far, and grows the time axis.
+SPEEDS = {"0.5×": 0.5, "1×": 1, "2×": 2, "4×": 4}
+MONTHS_PER_SEC = 9                     # 1× speed
+
+PLAYER_HTML = r"""<!doctype html><html><head><meta charset="utf-8"><style>
 *{box-sizing:border-box;margin:0}
 html,body{background:transparent;font-family:"Source Sans Pro","Source Sans",-apple-system,sans-serif;
   color:__INK__;overflow:hidden}
 .bar{display:flex;align-items:center;gap:14px;height:56px;padding:0 4px}
-#pp{flex:0 0 40px;height:40px;border-radius:50%;border:none;background:__ACCENT__;color:#fff;cursor:pointer;
+#pp{flex:0 0 40px;height:40px;border-radius:50%;border:none;background:__ACCENT__;cursor:pointer;
   display:grid;place-items:center;transition:transform .12s ease,filter .12s ease}
 #pp:hover{filter:brightness(1.1)} #pp:active{transform:scale(.94)}
 #pp svg{width:16px;height:16px;fill:#fff}
@@ -2151,84 +2146,149 @@ input[type=range]::-moz-range-thumb{width:12px;height:12px;border-radius:50%;bac
 .speed button:hover{opacity:1}
 .speed button.on{background:__CARD__;opacity:1;box-shadow:0 1px 2px rgba(0,0,0,.25)}
 </style></head><body><div class="bar">
-<button id="pp" title="Play (space)" aria-label="Play"></button>
+<button id="pp" aria-label="Play"></button>
 <span id="when"></span>
-<input id="scrub" type="range" min="0" max="__LAST__" value="0" aria-label="Month">
+<input id="scrub" type="range" min="0" max="__LAST__" step="any" value="__LAST__" aria-label="Month">
 <div class="speed" role="group" aria-label="Speed">__SPEEDS__</div>
 </div><script>
-const ID = "__ID__", LABELS = __LABELS__, BASE = __BASE__, N = LABELS.length;
-const P = window.parent;
+const ID = "__ID__", S = __SPEC__, RATE = __RATE__;
+const P = window.parent, N = S.x.length, LOG = S.log, DAY = 864e5;
 const ICON = {play: '<svg viewBox="0 0 16 16"><path d="M4 2.5v11l9.5-5.5z"/></svg>',
               pause: '<svg viewBox="0 0 16 16"><path d="M3.5 2h3v12h-3zM9.5 2h3v12h-3z"/></svg>',
               again: '<svg viewBox="0 0 16 16"><path d="M8 2.5a5.5 5.5 0 1 0 5.4 6.5h-1.7A3.9 3.9 0 1 1 8 4.1V6l3-2.75L8 .5z"/></svg>'};
-let i = 0, playing = false, speed = 1, timer = null;
 const pp = document.getElementById("pp"), scrub = document.getElementById("scrub"),
       when = document.getElementById("when");
+const au = v => LOG ? Math.log10(Math.max(v, 1e-9)) : v;        // data -> axis units
+const ua = v => LOG ? Math.pow(10, v) : v;                        // axis units -> data
+// running min/max of every line, so each frame's range is O(lines), not O(points)
+for (const L of S.lines) {
+  let lo = Infinity, hi = -Infinity; L.lo = []; L.hi = [];
+  for (const v of L.y) { if (v != null && (!LOG || v > 0)) { lo = Math.min(lo, v); hi = Math.max(hi, v); }
+                         L.lo.push(lo); L.hi.push(hi); }
+}
+const lineOf = Object.fromEntries(S.lines.map(L => [L.i, L]));
+let t = N - 1, playing = false, speed = 1, last = null, axis = null, dirty = true, busy = false, sig = "";
+
 function chartDiv() {
   return [...P.document.querySelectorAll(".js-plotly-plot")].find(d => d.layout && d.layout.meta === ID);
 }
-function show(k) {
-  const d = chartDiv();
-  if (!d || !P.Plotly) return Promise.resolve();
-  return P.Plotly.animate(d, [String(k + 1)], {frame: {duration: 0, redraw: false},
-                                               transition: {duration: 0}, mode: "immediate"});
+const shown = (gd, i) => { const v = gd.data[i] && gd.data[i].visible; return v === undefined || v === true; };
+const at = (arr, k, f) => k >= N - 1 ? arr[N - 1] : arr[k] + (arr[k + 1] - arr[k]) * f;
+function money(x) {
+  const a = Math.abs(x), trim = s => s.includes(".") ? s.replace(/\.?0+$/, "") : s;
+  if (a >= 1e6) return "$" + trim((x / 1e6).toFixed(2)) + "M";
+  if (a >= 1e4) return "$" + trim((x / 1e3).toFixed(1)) + "k";
+  return "$" + Math.round(x).toLocaleString("en-US");
 }
+const pct = v => { const c = (LOG ? v - 1 : v) * 100; return (c >= 0 ? "+" : "") +
+                   Math.round(c).toLocaleString("en-US") + "%"; };
+
+function render(gd, dt) {
+  const k = Math.min(Math.floor(t), N - 1), f = k >= N - 1 ? 0 : t - k, tail = f > 1e-6;
+  const xt = at(S.x, k, f), xs = S.x.slice(0, k + 1); if (tail) xs.push(xt);
+  const idx = [], X = [], Y = [], CD = [], TX = [];
+  const want = {1: [Infinity, -Infinity], 2: [Infinity, -Infinity]};
+  for (const L of S.lines) {
+    if (!shown(gd, L.i)) continue;
+    const yt = at(L.y, k, f), ys = L.y.slice(0, k + 1); if (tail) ys.push(yt);
+    idx.push(L.i); X.push(xs); Y.push(ys); TX.push(undefined);
+    if (L.cd) { const c = L.cd.slice(0, k + 1); if (tail) c.push(at(L.cd, k, f)); CD.push(c); }
+    else CD.push(undefined);
+    const w = want[L.row];
+    if (isFinite(L.lo[k])) { w[0] = Math.min(w[0], au(L.lo[k]), au(yt)); w[1] = Math.max(w[1], au(L.hi[k]), au(yt)); }
+  }
+  // value axes: what's visible so far, padded; eased so they glide instead of jumping
+  const target = {};
+  for (const row of [1, 2]) {
+    let [lo, hi] = want[row];
+    if (!isFinite(lo)) { lo = au(LOG ? 1 : 0); hi = lo + 1; }
+    if (!LOG) lo = Math.min(lo, row === 1 ? 0 : 0);
+    if (!LOG && row === 2) lo = 0;
+    const span = Math.max(hi - lo, LOG ? 0.05 : Math.abs(hi) * 0.05 + 1e-9);
+    target[row] = [lo - (row === 2 && !LOG ? 0 : 0.06 * span), hi + (row === 1 ? 0.24 : 0.12) * span];
+  }
+  const ease = dt == null || !axis ? 1 : 1 - Math.exp(-dt / 0.22);
+  axis = axis || {1: target[1], 2: target[2]};
+  for (const row of [1, 2]) axis[row] = axis[row].map((v, j) => v + (target[row][j] - v) * ease);
+  const span = Math.max(xt - S.x[0], 365 * DAY), x0 = S.x[0] - span * 0.02, x1 = S.x[0] + span * 1.22;
+  // line-end dots and values, nudged apart so they don't overprint
+  for (const row of [1, 2]) {
+    const tags = S.tags.filter(T => T.row === row && shown(gd, lineOf[T.line].i));
+    const vals = tags.map(T => at(lineOf[T.line].y, k, f));
+    const gap = (axis[row][1] - axis[row][0]) * 0.065, pos = vals.map(au);
+    const order = pos.map((_, j) => j).sort((a, b) => pos[a] - pos[b]);
+    for (let j = 1; j < order.length; j++) pos[order[j]] = Math.max(pos[order[j]], pos[order[j - 1]] + gap);
+    tags.forEach((T, j) => {
+      idx.push(T.dot, T.text); X.push([xt], [xt + span * 0.015]); Y.push([vals[j]], [ua(pos[j])]);
+      CD.push(undefined, undefined); TX.push(undefined, [T.fmt === "pct" ? pct(vals[j]) : money(vals[j])]);
+    });
+  }
+  idx.push(S.readout); X.push([x0 + span * 0.012]); Y.push([ua(axis[1][1])]); CD.push(undefined);
+  TX.push([S.headlines[k]]);
+  // Types restated every time: new x/y data makes Plotly re-guess axis types, and epoch-ms
+  // numbers would otherwise turn the time axis into plain numbers (and log into linear).
+  const yt = LOG ? "log" : "linear";
+  const lay = {"xaxis.range": [x0, x1], "xaxis2.range": [x0, x1], "xaxis.type": "date", "xaxis2.type": "date",
+               "yaxis.range": axis[1], "yaxis2.range": axis[2], "yaxis.type": yt, "yaxis2.type": yt};
+  busy = true;
+  return P.Plotly.update(gd, {x: X, y: Y, customdata: CD, text: TX}, lay, idx).finally(() => { busy = false; });
+}
+
 function paint() {
-  when.textContent = LABELS[i];
-  scrub.value = i;
-  scrub.style.setProperty("--p", (N > 1 ? 100 * i / (N - 1) : 0) + "%");
-  const atEnd = i >= N - 1;
+  const k = Math.min(Math.floor(t + 1e-9), N - 1);
+  when.textContent = S.labels[k];
+  scrub.value = t;
+  scrub.style.setProperty("--p", (N > 1 ? 100 * t / (N - 1) : 0) + "%");
+  const atEnd = t >= N - 1 - 1e-9;
   pp.innerHTML = playing ? ICON.pause : atEnd ? ICON.again : ICON.play;
   pp.setAttribute("aria-label", playing ? "Pause" : atEnd ? "Replay" : "Play");
 }
-function tick() {
-  if (!playing) return;
-  if (i >= N - 1) { playing = false; paint(); return; }
-  i += 1; paint();
-  show(i).then(() => { if (playing) timer = setTimeout(tick, BASE / speed); });
+function loop(now) {
+  const dt = last == null ? 0 : Math.min((now - last) / 1000, 0.1);
+  last = now;
+  const gd = chartDiv();
+  if (gd && P.Plotly) {
+    if (playing) { t = Math.min(t + dt * RATE * speed, N - 1); if (t >= N - 1) playing = false; paint(); }
+    const s2 = S.lines.map(L => shown(gd, L.i) ? 1 : 0).join("");
+    if (s2 !== sig) { sig = s2; dirty = true; }
+    // keep easing for a moment after stopping so the axes settle
+    if (!busy && (playing || dirty || settling > 0)) { render(gd, dirty && !playing ? null : dt); dirty = false;
+                                                     settling = playing ? 20 : settling - 1; }
+  }
+  requestAnimationFrame(loop);
 }
+let settling = 0;
 function toggle() {
-  if (playing) { playing = false; clearTimeout(timer); paint(); return; }
-  if (i >= N - 1) { i = 0; show(0); }
-  playing = true; paint(); timer = setTimeout(tick, BASE / speed);
+  if (playing) { playing = false; paint(); return; }
+  if (t >= N - 1 - 1e-9) { t = 0; axis = null; dirty = true; }
+  playing = true; paint();
 }
 pp.onclick = toggle;
-scrub.oninput = () => { i = +scrub.value; paint(); show(i); };
+scrub.oninput = () => { playing = false; t = +scrub.value; axis = null; dirty = true; paint(); };
 document.querySelectorAll(".speed button").forEach(b => b.onclick = () => {
   speed = +b.dataset.s;
   document.querySelectorAll(".speed button").forEach(x => x.classList.toggle("on", x === b));
 });
 document.addEventListener("keydown", e => { if (e.code === "Space") { e.preventDefault(); toggle(); } });
-paint();
+paint(); requestAnimationFrame(loop);
 </script></body></html>"""
 
 
-def _player_html(chart_id: str, labels: list[str]) -> str:
+def _player_html(chart_id: str, spec: dict) -> str:
     card, track = ("#262624", "#33332f") if DARK else ("#ffffff", "#e6e4dd")
-    speeds = "".join(f'<button data-s="{1 / mult:g}"{" class=on" if name == "1×" else ""}>{name}</button>'
+    speeds = "".join(f'<button data-s="{mult:g}"{" class=on" if mult == 1 else ""}>{name}</button>'
                      for name, mult in SPEEDS.items())
-    return (PLAYER_HTML.replace("__ID__", chart_id).replace("__LABELS__", json.dumps(labels))
-            .replace("__LAST__", str(len(labels) - 1)).replace("__BASE__", str(BASE_FRAME_MS))
+    return (PLAYER_HTML.replace("__ID__", chart_id).replace("__SPEC__", json.dumps(spec, separators=(",", ":")))
+            .replace("__LAST__", str(len(spec["x"]) - 1)).replace("__RATE__", str(MONTHS_PER_SEC))
             .replace("__SPEEDS__", speeds).replace("__INK__", INK_TEXT).replace("__ACCENT__", SERIES[0])
             .replace("__TRACK__", track).replace("__CARD__", card))
 
 
-SPEEDS = {"0.5×": 2, "1×": 1, "2×": 0.5, "4×": 0.25}       # frame time multipliers for the play buttons
-BASE_FRAME_MS = 110
-
-
-def _growth_animation(g: pd.DataFrame, a: str, b: str, lump: bool = True, log: bool = True,
-                      chart_id: str = "growth-demo") -> go.Figure:
-    """Two stacked panels replayed month by month: price change on top, account dollars below.
-    The value axes are fixed for the whole replay (log by default, so early growth is as visible
-    as late growth and the shape never jumps); only the time axis grows, like a "what if you'd
-    bought it in 2015" reel. Played by the player bar (_player_html), which finds this chart by
-    `chart_id` (stored in layout.meta).
-
-    Kept light so the replay stays smooth to the end: frames update only the line data
-    (Plotly's redraw=False fast path, no full re-render per month), dates go as epoch-ms
-    numbers and values are rounded, and the month/value readout is a text trace, since the
-    fast path doesn't touch the layout title. All of it runs in the browser."""
+def _growth_animation(g: pd.DataFrame, a: str, b: str, lump: bool = True, log: bool = False,
+                      chart_id: str = "growth-demo") -> tuple[go.Figure, dict]:
+    """The replay chart (drawn at its end state) plus the spec its player bar animates:
+    price change on top, account dollars below, values riding the line ends, a month/value
+    readout top-left. The player (_player_html) finds the chart by `chart_id` (layout.meta)."""
     from plotly.subplots import make_subplots
     fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.38, 0.62], vertical_spacing=0.09,
                         subplot_titles=("Price change since the start", "What your account is worth"))
@@ -2259,97 +2319,63 @@ def _growth_animation(g: pd.DataFrame, a: str, b: str, lump: bool = True, log: b
     color_of = {c: col for c, _, col, *_ in lines}
     tagged = {1: ["asset_price_chg", "bench_price_chg"],                     # line ends that get a label
               2: ["asset_dca", "bench_dca", *(["asset_lump", "bench_lump"] if lump else []), "contributed"]}
-    fmt_tag = {1: lambda v: f"{(v - 1 if log else v):+,.0%}", 2: _short_money}
+    spec_lines, line_no = [], {}
     for col, label, color, dash, row in lines:
         put_in, each = col == "contributed", col.startswith("chg:")
-        fig.add_scatter(x=ms[:1], y=plot[col].iloc[:1].tolist(), customdata=g[col].iloc[:1].round(4).tolist(),
-                        name=label, mode="lines", row=row, col=1,
+        line_no[col] = len(fig.data)
+        ys, cd = plot[col].tolist(), (g[col].round(4).tolist() if row == 1 else None)
+        fig.add_scatter(x=ms, y=ys, customdata=cd, name=label, legendgroup=col, mode="lines", row=row, col=1,
                         opacity=0.55 if each else 1, visible=True if not each or show_each else "legendonly",
                         line=dict(color=color, width=1.5 if put_in or each else 2.2, dash=dash,
                                   shape="hv" if put_in else "linear"),
-                        fill="tozeroy" if put_in and not log else None,
-                        fillcolor="rgba(150,150,140,0.12)" if put_in else None,
                         hovertemplate=f"{label}: " + ("%{customdata:+.1%}" if row == 1 else "%{y:$,.0f}")
                                       + "<extra></extra>")
-    n_lines = len(lines)
-    for row in (1, 2):                    # a dot on each tagged line end + its value beside it
-        fig.add_scatter(x=[], y=[], mode="markers", row=row, col=1, showlegend=False, hoverinfo="skip",
-                        marker=dict(size=7, color=[color_of[c] for c in tagged[row]], line=dict(width=0)))
-        fig.add_scatter(x=[], y=[], mode="text", row=row, col=1, showlegend=False, hoverinfo="skip",
-                        textposition="middle right", textfont=dict(size=12, color=[color_of[c] for c in tagged[row]]))
-    fig.add_scatter(x=[], y=[], mode="text", row=1, col=1, showlegend=False, hoverinfo="skip",  # readout
+        spec_lines.append({"i": line_no[col], "row": row, "y": ys, "cd": cd})
+    # A dot on each tagged line end + its value beside it, in the line's legend group, so
+    # clicking the line's legend name hides its label too.
+    spec_tags = []
+    for row in (1, 2):
+        for c in tagged[row]:
+            dot = len(fig.data)
+            fig.add_scatter(x=[], y=[], mode="markers", row=row, col=1, legendgroup=c, showlegend=False,
+                            hoverinfo="skip", marker=dict(size=7, color=color_of[c], line=dict(width=0)))
+            fig.add_scatter(x=[], y=[], mode="text", row=row, col=1, legendgroup=c, showlegend=False,
+                            hoverinfo="skip", textposition="middle right", cliponaxis=False,
+                            textfont=dict(size=12, color=color_of[c]))
+            spec_tags.append({"line": line_no[c], "dot": dot, "text": dot + 1, "row": row,
+                              "fmt": "pct" if row == 1 else "money"})
+    readout = len(fig.data)
+    fig.add_scatter(x=[], y=[], mode="text", row=1, col=1, showlegend=False, hoverinfo="skip",
                     textposition="bottom right", cliponaxis=False, textfont=dict(size=14, color=INK_TEXT))
 
-    # ---- value axes: fixed for the whole replay, so the picture never changes shape
-    price_cols = ["asset_price_chg", "bench_price_chg", *(holdings if show_each else [])]
-    dollar_cols = tagged[2]
-    p_vals, d_vals = plot[price_cols].to_numpy(), plot[dollar_cols].to_numpy()
     if log:
-        lo1, hi1 = np.log10(p_vals[p_vals > 0].min()), np.log10(p_vals.max())
-        y1 = [lo1 - 0.06 * (hi1 - lo1), hi1 + 0.22 * (hi1 - lo1)]          # headroom for the readout
-        lo2, hi2 = np.log10(d_vals[d_vals > 0].min()), np.log10(d_vals.max())
-        y2 = [lo2 - 0.06 * (hi2 - lo2), hi2 + 0.1 * (hi2 - lo2)]
-        fig.update_yaxes(type="log", range=y1, row=1, col=1,
-                         **dict(zip(("tickvals", "ticktext"),
-                                    _log_ticks(10 ** y1[0], 10 ** hi1, _pct_tick, offset=1.0))))
-        fig.update_yaxes(type="log", range=y2, row=2, col=1,
-                         **dict(zip(("tickvals", "ticktext"), _log_ticks(10 ** y2[0], 10 ** y2[1], _short_money))))
+        p_vals = plot[["asset_price_chg", "bench_price_chg", *holdings]].to_numpy()
+        d_vals = plot[tagged[2]].to_numpy()
+        fig.update_yaxes(type="log", row=1, col=1, **dict(zip(("tickvals", "ticktext"), _log_ticks(
+            float(p_vals[p_vals > 0].min()) * 0.8, float(p_vals.max()) * 1.5, _pct_tick, offset=1.0))))
+        fig.update_yaxes(type="log", row=2, col=1, **dict(zip(("tickvals", "ticktext"), _log_ticks(
+            float(d_vals[d_vals > 0].min()) * 0.8, float(d_vals.max()) * 1.5, _short_money))))
         fig.add_hline(y=1, line=dict(color=NEUTRAL, width=1), row=1, col=1)
-        readout_y = 10 ** y1[1]
     else:
-        lo1, hi1 = min(float(p_vals.min()), 0.0), float(p_vals.max())
-        y1 = [lo1 - 0.06 * (hi1 - lo1), hi1 + 0.22 * (hi1 - lo1)]
-        y2 = [0, float(d_vals.max()) * 1.12]
-        fig.update_yaxes(range=y1, tickformat=".0%", row=1, col=1)
-        fig.update_yaxes(range=y2, tickformat="$,.0f", row=2, col=1)
         fig.add_hline(y=0, line=dict(color=NEUTRAL, width=1), row=1, col=1)
-        readout_y = y1[1]
-
-    start = g.index[0]
-    day_ms = 86_400_000
+    fig.update_layout(hovermode="x unified", title_text="", meta=chart_id)
+    style(fig, height=700)
+    if not log:                            # after style(), which resets tick formats
+        fig.update_yaxes(tickformat="+,.0%", row=1, col=1)
+        fig.update_yaxes(tickformat="$,.0f", row=2, col=1)
+    fig.update_layout(legend=dict(y=-0.06), margin=dict(t=30, b=20))
+    fig.update_xaxes(type="date")
+    if log:
+        fig.update_yaxes(tickformat=None)
 
     def headline(r) -> str:
         return (f"<b>{r.name:%b %Y}</b>   put in {money(r['contributed'])}   ·   {a} {money(r['asset_dca'])}"
                 f"   ·   {b} {money(r['bench_dca'])}")
 
-    def view(k: int) -> tuple[list, list]:
-        """Time-axis range and the label traces for the first k rows. The time axis shows a
-        fixed first year, then grows with the replay (the only thing that rescales)."""
-        now = g.index[k - 1]
-        span_ms = max((now - start).days, 365) * day_ms
-        x0, x1 = ms[0] - span_ms * 0.02, ms[0] + span_ms * 1.2     # room on the right for the labels
-        tags = []
-        for row, rng in ((1, y1), (2, y2)):
-            ys = [float(plot[c].iloc[k - 1]) for c in tagged[row]]
-            gap = (rng[1] - rng[0]) * 0.06                           # in axis units (log10 on a log axis)
-            pos = ([10 ** v for v in _spread([np.log10(max(y, 1e-9)) for y in ys], gap)] if log
-                   else _spread(ys, gap))
-            tags += [go.Scatter(x=[ms[k - 1]] * len(ys), y=ys),
-                     go.Scatter(x=[ms[k - 1] + span_ms * 0.015] * len(ys), y=pos,
-                                text=[fmt_tag[row](v) for v in ys])]
-        tags.append(go.Scatter(x=[x0 + span_ms * 0.01], y=[readout_y], text=[headline(g.iloc[k - 1])]))
-        return [x0, x1], tags
-
-    frames = []
-    for k in range(1, len(g) + 1):
-        x_rng, tags = view(k)
-        frames.append(go.Frame(
-            name=str(k), layout={"xaxis": {"range": x_rng}, "xaxis2": {"range": x_rng}},
-            data=[go.Scatter(x=ms[:k], y=plot[c].iloc[:k].tolist(),       # % lines carry the raw change for hover
-                             **({"customdata": g[c].iloc[:k].round(4).tolist()} if row == 1 else {}))
-                  for c, _, _, _, row in lines] + tags))
-    fig.frames = frames
-    fig.update_layout(hovermode="x unified", title_text="", meta=chart_id)
-    style(fig, height=700)
-    fig.update_layout(legend=dict(y=-0.06), margin=dict(t=30, b=20))
-    fig.update_xaxes(type="date")
-    if log:
-        fig.update_yaxes(tickformat=None)
-    x_rng, tags = view(1)
-    for t, tag in zip(fig.data[n_lines:], tags):                 # start the labels on frame 1
-        t.update(x=tag.x, y=tag.y, text=tag.text)
-    fig.update_xaxes(range=x_rng)
-    return fig
+    spec = {"x": ms, "labels": [f"{d:%b %Y}" for d in g.index],
+            "headlines": [headline(r) for _, r in g.iterrows()],
+            "log": log, "lines": spec_lines, "tags": spec_tags, "readout": readout}
+    return fig, spec
 
 
 def _pick_holdings(vals: pd.Series) -> pd.Series | None:
@@ -2427,9 +2453,9 @@ def demo_tab() -> None:
         initial = c4.number_input("Starting amount ($)", 0.0, 1e8, 1000.0, 100.0, key="demo_initial")
         monthly = c5.number_input("Then each month ($)", 0.0, 1e7, 200.0, 25.0, key="demo_monthly")
         o1, o2, o3 = st.columns([1.2, 1, 1])
-        log = o3.segmented_control("Value axis", ["Log", "Linear"], default="Log", key="demo_scale",
-                                   help="Log: every doubling takes the same height, so $1k → $2k looks as "
-                                        "big as $100k → $200k. Linear: the early years sit flat at the bottom.")
+        log = o3.segmented_control("Value axis", ["Linear", "Log"], default="Linear", key="demo_scale_v2",
+                                   help="Both follow the replay as it grows. Log: every doubling takes the same "
+                                        "height, so $1k → $2k looks as big as $100k → $200k.")
         show_lump = o1.toggle("Show all-on-day-one lines", value=True, key="demo_lump",
                               help="The lump sum starts with the whole total invested, so early on it sets "
                                    "the scale. Turn off to let the monthly-investing race fill the chart.")
@@ -2483,10 +2509,9 @@ def demo_tab() -> None:
     flags = f"{show_lump}{log}".encode()
     chart_id = "growth-" + hashlib.md5(pd.util.hash_pandas_object(g).values.tobytes() + flags).hexdigest()[:10]
     with st.container(border=True):
-        st.plotly_chart(_growth_animation(g, asset, bench, lump=show_lump, log=log != "Linear",
-                                          chart_id=chart_id),
-                        width="stretch", theme="streamlit", config={"displayModeBar": False})
-        st.iframe(_player_html(chart_id, [f"{d:%b %Y}" for d in g.index]), height=60)
+        fig, spec = _growth_animation(g, asset, bench, lump=show_lump, log=log == "Log", chart_id=chart_id)
+        st.plotly_chart(fig, width="stretch", theme="streamlit", config={"displayModeBar": False})
+        st.iframe(_player_html(chart_id, spec), height=60)
     st.caption("Change speed any time, even mid-replay; drag the bar to jump to a month; space plays and "
                "pauses. Click a name in the legend to hide or show its line.")
 
