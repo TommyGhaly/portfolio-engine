@@ -5,6 +5,8 @@ View-only by design: there is no button that places orders.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 from pathlib import Path
 
 import numpy as np
@@ -2084,10 +2086,149 @@ def contribute_tab() -> None:
 
 # ---------------------------------------------------------------- demo tab
 
-def _growth_animation(g: pd.DataFrame, a: str, b: str, speed_ms: int) -> go.Figure:
-    """Two stacked panels replayed month by month with a Play button: price change on top,
-    account dollars below. All animation runs in the browser (Plotly frames), so pressing
-    Play never triggers a Streamlit rerun."""
+def _short_money(x: float) -> str:
+    """$950 · $9,800 · $48.2k · $1.25M: compact enough to ride on a line end."""
+    a = abs(x)
+    trim = lambda t: t.rstrip("0").rstrip(".") if "." in t else t      # noqa: E731  $10.0k -> $10k
+    return (f"${trim(f'{x / 1e6:,.2f}')}M" if a >= 1e6 else f"${trim(f'{x / 1e3:,.1f}')}k" if a >= 1e4
+            else f"${x:,.0f}")
+
+
+def _spread(ys: list[float], gap: float) -> list[float]:
+    """Nudge label heights apart so stacked line-end labels don't overprint (order kept)."""
+    order = sorted(range(len(ys)), key=lambda i: ys[i])
+    out = list(ys)
+    for prev, cur in zip(order, order[1:]):
+        out[cur] = max(out[cur], out[prev] + gap)
+    return out
+
+
+def _log_ticks(lo: float, hi: float, fmt, offset: float = 0.0) -> tuple[list[float], list[str]]:
+    """Round-number ticks for a log axis spanning lo..hi, about 4 to 7 of them: 1-2-5 steps
+    over a short range, 1-3 or powers of ten over a long one. offset=1 is for growth
+    multiples, putting the ticks at round % changes (growth = 1 + 10%, 1 + 100%, ...)."""
+    decades = np.log10(hi / lo)
+    mults = (1, 2, 5) if decades <= 2 else (1, 3) if decades <= 3.5 else (1,)
+    if offset:                                   # round % changes from +10% up, plus 0% and drops
+        small = decades <= 0.8                   # over a longer range, ±10–30% ticks pile up around 0%
+        cands = ([1.0, 0.5, 0.25, 0.1] + ([0.9, 0.75] if small else [])
+                 + [1 + m * 10.0 ** e for e in range(-1 if small else 0, 7) for m in mults])
+    else:
+        e0, e1 = int(np.floor(np.log10(lo))), int(np.ceil(np.log10(hi))) + 1
+        cands = [m * 10.0 ** e for e in range(e0, e1) for m in mults]
+    vals = sorted(v for v in set(cands) if lo <= v <= hi)
+    return vals, [fmt(v) for v in vals]
+
+
+def _pct_tick(growth: float) -> str:
+    chg = growth - 1
+    return "0%" if abs(chg) < 1e-9 else f"{chg:+,.0%}"
+
+
+# The replay's controls: Plotly's built-in buttons and slider can barely be styled, so the
+# player bar is a small HTML page of its own (st.iframe). Its iframe is same-origin with the
+# dashboard, so it finds the chart on the page and steps it with Plotly.animate: no rerun,
+# speed changes take effect on the next month, and the scrubber jumps anywhere.
+PLAYER_HTML = """<!doctype html><html><head><meta charset="utf-8"><style>
+*{box-sizing:border-box;margin:0}
+html,body{background:transparent;font-family:"Source Sans Pro","Source Sans",-apple-system,sans-serif;
+  color:__INK__;overflow:hidden}
+.bar{display:flex;align-items:center;gap:14px;height:56px;padding:0 4px}
+#pp{flex:0 0 40px;height:40px;border-radius:50%;border:none;background:__ACCENT__;color:#fff;cursor:pointer;
+  display:grid;place-items:center;transition:transform .12s ease,filter .12s ease}
+#pp:hover{filter:brightness(1.1)} #pp:active{transform:scale(.94)}
+#pp svg{width:16px;height:16px;fill:#fff}
+#when{flex:0 0 72px;font-weight:700;font-size:15px;font-variant-numeric:tabular-nums}
+input[type=range]{flex:1;-webkit-appearance:none;appearance:none;height:6px;border-radius:99px;cursor:pointer;
+  background:linear-gradient(to right,__ACCENT__ var(--p,0%),__TRACK__ var(--p,0%))}
+input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:16px;height:16px;border-radius:50%;
+  background:#fff;border:3px solid __ACCENT__;box-shadow:0 1px 3px rgba(0,0,0,.3)}
+input[type=range]::-moz-range-thumb{width:12px;height:12px;border-radius:50%;background:#fff;
+  border:3px solid __ACCENT__}
+.speed{flex:0 0 auto;display:flex;padding:3px;border-radius:99px;background:__TRACK__}
+.speed button{border:none;background:transparent;color:__INK__;opacity:.7;font:inherit;font-weight:600;
+  font-size:13px;padding:5px 11px;border-radius:99px;cursor:pointer}
+.speed button:hover{opacity:1}
+.speed button.on{background:__CARD__;opacity:1;box-shadow:0 1px 2px rgba(0,0,0,.25)}
+</style></head><body><div class="bar">
+<button id="pp" title="Play (space)" aria-label="Play"></button>
+<span id="when"></span>
+<input id="scrub" type="range" min="0" max="__LAST__" value="0" aria-label="Month">
+<div class="speed" role="group" aria-label="Speed">__SPEEDS__</div>
+</div><script>
+const ID = "__ID__", LABELS = __LABELS__, BASE = __BASE__, N = LABELS.length;
+const P = window.parent;
+const ICON = {play: '<svg viewBox="0 0 16 16"><path d="M4 2.5v11l9.5-5.5z"/></svg>',
+              pause: '<svg viewBox="0 0 16 16"><path d="M3.5 2h3v12h-3zM9.5 2h3v12h-3z"/></svg>',
+              again: '<svg viewBox="0 0 16 16"><path d="M8 2.5a5.5 5.5 0 1 0 5.4 6.5h-1.7A3.9 3.9 0 1 1 8 4.1V6l3-2.75L8 .5z"/></svg>'};
+let i = 0, playing = false, speed = 1, timer = null;
+const pp = document.getElementById("pp"), scrub = document.getElementById("scrub"),
+      when = document.getElementById("when");
+function chartDiv() {
+  return [...P.document.querySelectorAll(".js-plotly-plot")].find(d => d.layout && d.layout.meta === ID);
+}
+function show(k) {
+  const d = chartDiv();
+  if (!d || !P.Plotly) return Promise.resolve();
+  return P.Plotly.animate(d, [String(k + 1)], {frame: {duration: 0, redraw: false},
+                                               transition: {duration: 0}, mode: "immediate"});
+}
+function paint() {
+  when.textContent = LABELS[i];
+  scrub.value = i;
+  scrub.style.setProperty("--p", (N > 1 ? 100 * i / (N - 1) : 0) + "%");
+  const atEnd = i >= N - 1;
+  pp.innerHTML = playing ? ICON.pause : atEnd ? ICON.again : ICON.play;
+  pp.setAttribute("aria-label", playing ? "Pause" : atEnd ? "Replay" : "Play");
+}
+function tick() {
+  if (!playing) return;
+  if (i >= N - 1) { playing = false; paint(); return; }
+  i += 1; paint();
+  show(i).then(() => { if (playing) timer = setTimeout(tick, BASE / speed); });
+}
+function toggle() {
+  if (playing) { playing = false; clearTimeout(timer); paint(); return; }
+  if (i >= N - 1) { i = 0; show(0); }
+  playing = true; paint(); timer = setTimeout(tick, BASE / speed);
+}
+pp.onclick = toggle;
+scrub.oninput = () => { i = +scrub.value; paint(); show(i); };
+document.querySelectorAll(".speed button").forEach(b => b.onclick = () => {
+  speed = +b.dataset.s;
+  document.querySelectorAll(".speed button").forEach(x => x.classList.toggle("on", x === b));
+});
+document.addEventListener("keydown", e => { if (e.code === "Space") { e.preventDefault(); toggle(); } });
+paint();
+</script></body></html>"""
+
+
+def _player_html(chart_id: str, labels: list[str]) -> str:
+    card, track = ("#262624", "#33332f") if DARK else ("#ffffff", "#e6e4dd")
+    speeds = "".join(f'<button data-s="{1 / mult:g}"{" class=on" if name == "1×" else ""}>{name}</button>'
+                     for name, mult in SPEEDS.items())
+    return (PLAYER_HTML.replace("__ID__", chart_id).replace("__LABELS__", json.dumps(labels))
+            .replace("__LAST__", str(len(labels) - 1)).replace("__BASE__", str(BASE_FRAME_MS))
+            .replace("__SPEEDS__", speeds).replace("__INK__", INK_TEXT).replace("__ACCENT__", SERIES[0])
+            .replace("__TRACK__", track).replace("__CARD__", card))
+
+
+SPEEDS = {"0.5×": 2, "1×": 1, "2×": 0.5, "4×": 0.25}       # frame time multipliers for the play buttons
+BASE_FRAME_MS = 110
+
+
+def _growth_animation(g: pd.DataFrame, a: str, b: str, lump: bool = True, log: bool = True,
+                      chart_id: str = "growth-demo") -> go.Figure:
+    """Two stacked panels replayed month by month: price change on top, account dollars below.
+    The value axes are fixed for the whole replay (log by default, so early growth is as visible
+    as late growth and the shape never jumps); only the time axis grows, like a "what if you'd
+    bought it in 2015" reel. Played by the player bar (_player_html), which finds this chart by
+    `chart_id` (stored in layout.meta).
+
+    Kept light so the replay stays smooth to the end: frames update only the line data
+    (Plotly's redraw=False fast path, no full re-render per month), dates go as epoch-ms
+    numbers and values are rounded, and the month/value readout is a text trace, since the
+    fast path doesn't touch the layout title. All of it runs in the browser."""
     from plotly.subplots import make_subplots
     fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.38, 0.62], vertical_spacing=0.09,
                         subplot_titles=("Price change since the start", "What your account is worth"))
@@ -2095,66 +2236,136 @@ def _growth_animation(g: pd.DataFrame, a: str, b: str, speed_ms: int) -> go.Figu
     if len(holdings) < 2:                 # a single ticker is already the main line
         holdings = []
     show_each = len(holdings) <= 5
-    lines = [  # (column, label, color, dash, row, y-format)
-        *[(c, f"{c[4:]} price", SERIES[2 + i % 6], "solid", 1, "%{y:+.1%}") for i, c in enumerate(holdings)],
-        ("asset_price_chg", f"{a} price", SERIES[0], "solid", 1, "%{y:+.1%}"),
-        ("bench_price_chg", f"{b} price", SERIES[1], "solid", 1, "%{y:+.1%}"),
-        ("contributed", "Put in (your money)", NEUTRAL, "solid", 2, "%{y:$,.0f}"),
-        ("asset_dca", f"{a}, invested monthly", SERIES[0], "solid", 2, "%{y:$,.0f}"),
-        ("bench_dca", f"{b}, invested monthly", SERIES[1], "solid", 2, "%{y:$,.0f}"),
-        ("asset_lump", f"{a}, all on day one", SERIES[0], "dot", 2, "%{y:$,.0f}"),
-        ("bench_lump", f"{b}, all on day one", SERIES[1], "dot", 2, "%{y:$,.0f}"),
+    # On a log axis the price panel plots growth multiples (1 + change), labelled as % change.
+    plot = g.copy()
+    pct_cols = [c for c in g.columns if c.endswith("_price_chg") or c.startswith("chg:")]
+    if log:
+        plot[pct_cols] = plot[pct_cols] + 1
+    plot[pct_cols] = plot[pct_cols].round(5)
+    money_cols = [c for c in plot.columns if c not in pct_cols]
+    plot[money_cols] = plot[money_cols].round(2)
+    # epoch ms (far smaller than date strings); via Timedelta so it's right whatever unit pandas stores
+    ms = ((g.index - pd.Timestamp("1970-01-01")) // pd.Timedelta(milliseconds=1)).astype("int64").tolist()
+    lines = [  # (column, label, color, dash, row)
+        *[(c, f"{c[4:]} price", SERIES[2 + i % 6], "solid", 1) for i, c in enumerate(holdings)],
+        ("asset_price_chg", f"{a} price", SERIES[0], "solid", 1),
+        ("bench_price_chg", f"{b} price", SERIES[1], "solid", 1),
+        ("contributed", "Put in (your money)", NEUTRAL, "solid", 2),
+        ("asset_dca", f"{a}, invested monthly", SERIES[0], "solid", 2),
+        ("bench_dca", f"{b}, invested monthly", SERIES[1], "solid", 2),
+        *([("asset_lump", f"{a}, all on day one", SERIES[0], "dot", 2),
+           ("bench_lump", f"{b}, all on day one", SERIES[1], "dot", 2)] if lump else []),
     ]
-    first = g.iloc[:1]
-    for col, label, color, dash, row, fmt in lines:
+    color_of = {c: col for c, _, col, *_ in lines}
+    tagged = {1: ["asset_price_chg", "bench_price_chg"],                     # line ends that get a label
+              2: ["asset_dca", "bench_dca", *(["asset_lump", "bench_lump"] if lump else []), "contributed"]}
+    fmt_tag = {1: lambda v: f"{(v - 1 if log else v):+,.0%}", 2: _short_money}
+    for col, label, color, dash, row in lines:
         put_in, each = col == "contributed", col.startswith("chg:")
-        fig.add_scatter(x=first.index, y=first[col], name=label, mode="lines", row=row, col=1,
+        fig.add_scatter(x=ms[:1], y=plot[col].iloc[:1].tolist(), customdata=g[col].iloc[:1].round(4).tolist(),
+                        name=label, mode="lines", row=row, col=1,
                         opacity=0.55 if each else 1, visible=True if not each or show_each else "legendonly",
                         line=dict(color=color, width=1.5 if put_in or each else 2.2, dash=dash,
                                   shape="hv" if put_in else "linear"),
-                        fill="tozeroy" if put_in else None,
+                        fill="tozeroy" if put_in and not log else None,
                         fillcolor="rgba(150,150,140,0.12)" if put_in else None,
-                        hovertemplate=f"{label}: {fmt}<extra></extra>")
+                        hovertemplate=f"{label}: " + ("%{customdata:+.1%}" if row == 1 else "%{y:$,.0f}")
+                                      + "<extra></extra>")
+    n_lines = len(lines)
+    for row in (1, 2):                    # a dot on each tagged line end + its value beside it
+        fig.add_scatter(x=[], y=[], mode="markers", row=row, col=1, showlegend=False, hoverinfo="skip",
+                        marker=dict(size=7, color=[color_of[c] for c in tagged[row]], line=dict(width=0)))
+        fig.add_scatter(x=[], y=[], mode="text", row=row, col=1, showlegend=False, hoverinfo="skip",
+                        textposition="middle right", textfont=dict(size=12, color=[color_of[c] for c in tagged[row]]))
+    fig.add_scatter(x=[], y=[], mode="text", row=1, col=1, showlegend=False, hoverinfo="skip",  # readout
+                    textposition="bottom right", cliponaxis=False, textfont=dict(size=14, color=INK_TEXT))
+
+    # ---- value axes: fixed for the whole replay, so the picture never changes shape
+    price_cols = ["asset_price_chg", "bench_price_chg", *(holdings if show_each else [])]
+    dollar_cols = tagged[2]
+    p_vals, d_vals = plot[price_cols].to_numpy(), plot[dollar_cols].to_numpy()
+    if log:
+        lo1, hi1 = np.log10(p_vals[p_vals > 0].min()), np.log10(p_vals.max())
+        y1 = [lo1 - 0.06 * (hi1 - lo1), hi1 + 0.22 * (hi1 - lo1)]          # headroom for the readout
+        lo2, hi2 = np.log10(d_vals[d_vals > 0].min()), np.log10(d_vals.max())
+        y2 = [lo2 - 0.06 * (hi2 - lo2), hi2 + 0.1 * (hi2 - lo2)]
+        fig.update_yaxes(type="log", range=y1, row=1, col=1,
+                         **dict(zip(("tickvals", "ticktext"),
+                                    _log_ticks(10 ** y1[0], 10 ** hi1, _pct_tick, offset=1.0))))
+        fig.update_yaxes(type="log", range=y2, row=2, col=1,
+                         **dict(zip(("tickvals", "ticktext"), _log_ticks(10 ** y2[0], 10 ** y2[1], _short_money))))
+        fig.add_hline(y=1, line=dict(color=NEUTRAL, width=1), row=1, col=1)
+        readout_y = 10 ** y1[1]
+    else:
+        lo1, hi1 = min(float(p_vals.min()), 0.0), float(p_vals.max())
+        y1 = [lo1 - 0.06 * (hi1 - lo1), hi1 + 0.22 * (hi1 - lo1)]
+        y2 = [0, float(d_vals.max()) * 1.12]
+        fig.update_yaxes(range=y1, tickformat=".0%", row=1, col=1)
+        fig.update_yaxes(range=y2, tickformat="$,.0f", row=2, col=1)
+        fig.add_hline(y=0, line=dict(color=NEUTRAL, width=1), row=1, col=1)
+        readout_y = y1[1]
+
+    start = g.index[0]
+    day_ms = 86_400_000
 
     def headline(r) -> str:
-        return (f"<b>{r.name:%b %Y}</b> · put in {money(r['contributed'])} · {a} {money(r['asset_dca'])} "
-                f"· {b} {money(r['bench_dca'])}")
+        return (f"<b>{r.name:%b %Y}</b>   put in {money(r['contributed'])}   ·   {a} {money(r['asset_dca'])}"
+                f"   ·   {b} {money(r['bench_dca'])}")
 
-    frames, steps = [], []
+    def view(k: int) -> tuple[list, list]:
+        """Time-axis range and the label traces for the first k rows. The time axis shows a
+        fixed first year, then grows with the replay (the only thing that rescales)."""
+        now = g.index[k - 1]
+        span_ms = max((now - start).days, 365) * day_ms
+        x0, x1 = ms[0] - span_ms * 0.02, ms[0] + span_ms * 1.2     # room on the right for the labels
+        tags = []
+        for row, rng in ((1, y1), (2, y2)):
+            ys = [float(plot[c].iloc[k - 1]) for c in tagged[row]]
+            gap = (rng[1] - rng[0]) * 0.06                           # in axis units (log10 on a log axis)
+            pos = ([10 ** v for v in _spread([np.log10(max(y, 1e-9)) for y in ys], gap)] if log
+                   else _spread(ys, gap))
+            tags += [go.Scatter(x=[ms[k - 1]] * len(ys), y=ys),
+                     go.Scatter(x=[ms[k - 1] + span_ms * 0.015] * len(ys), y=pos,
+                                text=[fmt_tag[row](v) for v in ys])]
+        tags.append(go.Scatter(x=[x0 + span_ms * 0.01], y=[readout_y], text=[headline(g.iloc[k - 1])]))
+        return [x0, x1], tags
+
+    frames = []
     for k in range(1, len(g) + 1):
-        upto = g.iloc[:k]
-        frames.append(go.Frame(name=str(k), data=[go.Scatter(x=upto.index, y=upto[c]) for c, *_ in lines],
-                               layout=dict(title_text=headline(upto.iloc[-1]))))
-        when = upto.index[-1]
-        steps.append(dict(method="animate", label=f"{when:%Y}" if when.month == 1 else "",
-                          args=[[str(k)], dict(mode="immediate", frame=dict(duration=0, redraw=True),
-                                               transition=dict(duration=0))]))
+        x_rng, tags = view(k)
+        frames.append(go.Frame(
+            name=str(k), layout={"xaxis": {"range": x_rng}, "xaxis2": {"range": x_rng}},
+            data=[go.Scatter(x=ms[:k], y=plot[c].iloc[:k].tolist(),       # % lines carry the raw change for hover
+                             **({"customdata": g[c].iloc[:k].round(4).tolist()} if row == 1 else {}))
+                  for c, _, _, _, row in lines] + tags))
     fig.frames = frames
-    play = dict(frame=dict(duration=speed_ms, redraw=True), transition=dict(duration=0),
-                fromcurrent=True, mode="immediate")
-    fig.update_layout(
-        title_text=headline(g.iloc[0]), hovermode="x unified",
-        updatemenus=[dict(type="buttons", direction="left", x=0, y=-0.1, xanchor="left", yanchor="top",
-                          pad=dict(r=8, t=0), showactive=False,
-                          buttons=[dict(label="▶ Play", method="animate", args=[None, play]),
-                                   dict(label="❚❚ Pause", method="animate",
-                                        args=[[None], dict(mode="immediate", frame=dict(duration=0))])])],
-        sliders=[dict(active=0, steps=steps, x=0.17, len=0.83, y=-0.085, yanchor="top",
-                      currentvalue=dict(visible=False), pad=dict(t=0), ticklen=0, tickcolor="rgba(0,0,0,0)",
-                      font=dict(size=10))],
-    )
+    fig.update_layout(hovermode="x unified", title_text="", meta=chart_id)
     style(fig, height=700)
-    fig.update_layout(legend=dict(y=-0.2), margin=dict(b=60))
-    # Fix the axes to the full history so the lines draw into a still frame instead of rescaling.
-    pad = (g.index[-1] - g.index[0]) * 0.01
-    fig.update_xaxes(range=[g.index[0] - pad, g.index[-1] + pad])
-    p = g[["asset_price_chg", "bench_price_chg", *(holdings if show_each else [])]]
-    lo, hi = float(p.min().min()), float(p.max().max())
-    fig.update_yaxes(range=[lo - 0.05 * (hi - lo), hi + 0.05 * (hi - lo)], tickformat=".0%", row=1, col=1)
-    fig.add_hline(y=0, line=dict(color=NEUTRAL, width=1), row=1, col=1)
-    dollars = g[["contributed", "asset_dca", "bench_dca", "asset_lump", "bench_lump"]]
-    fig.update_yaxes(range=[0, float(dollars.max().max()) * 1.05], tickformat="$,.0f", row=2, col=1)
+    fig.update_layout(legend=dict(y=-0.06), margin=dict(t=30, b=20))
+    fig.update_xaxes(type="date")
+    if log:
+        fig.update_yaxes(tickformat=None)
+    x_rng, tags = view(1)
+    for t, tag in zip(fig.data[n_lines:], tags):                 # start the labels on frame 1
+        t.update(x=tag.x, y=tag.y, text=tag.text)
+    fig.update_xaxes(range=x_rng)
     return fig
+
+
+def _pick_holdings(vals: pd.Series) -> pd.Series | None:
+    """Let the viewer switch holdings in or out of the replay. Shares shown are of today's
+    value; the picked ones are scaled back up to 100%."""
+    order = vals.sort_values(ascending=False)
+    share = order / order.sum()
+    picked = st.multiselect(
+        "Holdings in the replay", list(order.index), default=list(order.index),
+        format_func=lambda t: f"{t} · {share[t]:.0%}",
+        key="demo_pick_" + "_".join(sorted(order.index)),        # fresh picker when the list changes
+        help="Remove a holding to see the replay without it. The rest are scaled back up to 100%.")
+    if not picked:
+        st.info("Pick at least one holding to replay.")
+        return None
+    return order[picked]
 
 
 def demo_holdings_mix(bench: str, start: pd.Timestamp, offline: bool):
@@ -2168,7 +2379,8 @@ def demo_holdings_mix(bench: str, start: pd.Timestamp, offline: bool):
         st.info("Your holdings file has no positions to replay. Switch to **One ticker** above.")
         return None
     if offline:
-        return vals / vals.sum(), None
+        vals = _pick_holdings(vals)
+        return None if vals is None else (vals / vals.sum(), None)
     px, missing = cached_holdings_prices(tuple(vals.index), bench, f"{start:%Y-%m-%d}")
     first = px.apply(lambda c: c.first_valid_index())
     late = {t: first[t] for t in vals.index if t in px.columns and first[t] is not None
@@ -2178,8 +2390,11 @@ def demo_holdings_mix(bench: str, start: pd.Timestamp, offline: bool):
     if keep.empty:
         st.info("None of your holdings have prices back to this start date. Try a later start.")
         return None
+    left_share = 1 - keep.sum() / vals.sum()              # unpriced only, not ones the viewer removed
+    keep = _pick_holdings(keep)
+    if keep is None:
+        return None
     w = keep / keep.sum()
-    left_share = 1 - keep.sum() / vals.sum()
     st.caption("Your mix today, replayed from the start date: " + " · ".join(
         f"**{t}** {x:.0%}" for t, x in w.sort_values(ascending=False).items())
         + ". Uses today's split for every buy, not what you actually bought when; cash isn't included. "
@@ -2203,7 +2418,7 @@ def demo_tab() -> None:
     with st.container(border=True):
         mode = st.radio("Invest in", ["My holdings", "One ticker"], horizontal=True, key="demo_mode",
                         help="My holdings: each dollar is split the way your holdings file is split today.")
-        c1, c2, c3, c4, c5, c6 = st.columns([1, 1, 1, 1, 1, 1])
+        c1, c2, c3, c4, c5 = st.columns(5)
         asset = (c1.text_input("Ticker", "QQQ", key="demo_asset").strip().upper() if mode == "One ticker"
                  else "Your holdings")
         bench = c2.text_input("Benchmark", "SPY", key="demo_bench").strip().upper()
@@ -2211,8 +2426,14 @@ def demo_tab() -> None:
                               max_value=pd.Timestamp.today() - pd.Timedelta(days=90), key="demo_start")
         initial = c4.number_input("Starting amount ($)", 0.0, 1e8, 1000.0, 100.0, key="demo_initial")
         monthly = c5.number_input("Then each month ($)", 0.0, 1e7, 200.0, 25.0, key="demo_monthly")
-        speed = c6.select_slider("Play speed", ["Slow", "Normal", "Fast"], value="Normal", key="demo_speed")
-        offline = st.toggle("Use offline sample data", value=False, key="demo_offline",
+        o1, o2, o3 = st.columns([1.2, 1, 1])
+        log = o3.segmented_control("Value axis", ["Log", "Linear"], default="Log", key="demo_scale",
+                                   help="Log: every doubling takes the same height, so $1k → $2k looks as "
+                                        "big as $100k → $200k. Linear: the early years sit flat at the bottom.")
+        show_lump = o1.toggle("Show all-on-day-one lines", value=True, key="demo_lump",
+                              help="The lump sum starts with the whole total invested, so early on it sets "
+                                   "the scale. Turn off to let the monthly-investing race fill the chart.")
+        offline = o2.toggle("Use offline sample data", value=False, key="demo_offline",
                             help="Made-up prices (no download) for trying the demo without internet.")
     if not asset or not bench or asset == bench:
         st.info("Pick two different tickers.")
@@ -2259,8 +2480,15 @@ def demo_tab() -> None:
          help="The same total, invested on the first day instead of spread out. Usually ahead when "
               "prices rose, because every dollar had longer to compound.")
 
-    ms = {"Slow": 220, "Normal": 110, "Fast": 45}[speed]
-    chart(_growth_animation(g, asset, bench, ms))
+    flags = f"{show_lump}{log}".encode()
+    chart_id = "growth-" + hashlib.md5(pd.util.hash_pandas_object(g).values.tobytes() + flags).hexdigest()[:10]
+    with st.container(border=True):
+        st.plotly_chart(_growth_animation(g, asset, bench, lump=show_lump, log=log != "Linear",
+                                          chart_id=chart_id),
+                        width="stretch", theme="streamlit", config={"displayModeBar": False})
+        st.iframe(_player_html(chart_id, [f"{d:%b %Y}" for d in g.index]), height=60)
+    st.caption("Change speed any time, even mid-replay; drag the bar to jump to a month; space plays and "
+               "pauses. Click a name in the legend to hide or show its line.")
 
     years = (g.index[-1] - g.index[0]).days / 365.25
     a_in = "your holdings" if mode == "My holdings" else asset      # mid-sentence name
