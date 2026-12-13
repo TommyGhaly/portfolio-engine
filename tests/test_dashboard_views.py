@@ -257,3 +257,73 @@ def test_growth_demo_benchmark_can_be_a_holding(prices):
     a, b = prices.columns[:2]
     g = V.growth_demo(prices, pd.Series({a: 0.5, b: 0.5}), b, initial=100, monthly=10)
     assert {f"chg:{a}", f"chg:{b}"} <= set(g.columns)
+
+
+# ------------------------------------------------------------------ hypothetical holdings
+
+def _bench_prices(seed=4):
+    px = synthetic_prices(n_assets=4, n_days=252 * 3, seed=seed)
+    return px.rename(columns=dict(zip(px.columns, ["SPY", "AAA", "BBB", "CCC"])))
+
+
+def _px(prices):
+    """A price_fn backed by a {symbol: price} dict."""
+    return lambda instruments: {i.key: prices[i.symbol] for i in instruments if i.symbol in prices}
+
+
+def test_scenario_snapshot_prices_shares():
+    snap = V.scenario_snapshot([{"symbol": "aaa", "type": "Stock / ETF", "quantity": 2},
+                                {"symbol": "AAA", "type": "Stock / ETF", "quantity": 1.5},
+                                {"symbol": "", "quantity": 10}, {"symbol": "BBB", "quantity": 0},
+                                {"symbol": "BTC", "type": "Crypto", "quantity": 0.01},
+                                {"symbol": "NOPE", "quantity": 3}], cash=-5,
+                               price_fn=_px({"AAA": 10.0, "BTC": 50_000.0}))
+    vals = {p.instrument.symbol: (p.quantity, p.value) for p in snap.positions.values()}
+    assert vals == {"AAA": (3.5, 35.0), "BTC": (0.01, 500.0), "NOPE": (3, 0.0)} and snap.cash == 0
+    assert "BTC-USD" in V.holdings_symbols(snap)
+
+
+def test_snapshot_rows_round_trip():
+    a = Instrument("AAA")
+    real = Snapshot(cash=40, positions={a.key: Position(a, 3, 20.0)}, prices={a.key: 20.0})
+    rows = V.snapshot_rows(real)
+    assert rows == [{"symbol": "AAA", "type": "Stock / ETF", "quantity": 3}]
+    assert V.scenario_snapshot(rows, real.cash, _px({"AAA": 20.0})).positions[a.key].value == 60
+
+
+def test_scenarios_file_round_trip(tmp_path):
+    f = tmp_path / "holdings.scenarios.yaml"
+    assert V.load_scenarios(f) == {}
+    sc = {"Add bonds": {"cash": 10.0, "positions": [{"symbol": "AAA", "type": "Stock / ETF", "quantity": 6.13}]}}
+    V.save_scenarios(sc, f)
+    assert V.load_scenarios(f) == sc
+
+
+def test_compare_scenarios_lines_up():
+    px = _bench_prices()
+    last = _px(px.iloc[-1].to_dict())
+    snaps = {"one": V.scenario_snapshot([{"symbol": "AAA", "quantity": 1}], price_fn=last),
+             "two": V.scenario_snapshot([{"symbol": "AAA", "quantity": 1}, {"symbol": "BBB", "quantity": 1}],
+                                        100, price_fn=last),
+             "bad": V.scenario_snapshot([{"symbol": "ZZZ", "quantity": 1}], price_fn=last)}
+    c = V.compare_scenarios(snaps, px, lookback=252)
+    assert set(c.risks) == {"one", "two"} and "bad" in c.failed
+    assert list(c.stats.index) == ["one", "two"]
+    assert c.stats.loc["two", "total value"] == pytest.approx(px["AAA"].iloc[-1] + px["BBB"].iloc[-1] + 100)
+    assert c.stats.loc["one", "effective bets"] == pytest.approx(1)
+    assert (c.growth.iloc[0] == 1).all() and "SPY" in c.growth
+    assert c.weights.loc["AAA", "one"] == pytest.approx(1)
+    assert c.weights.loc["Cash", "two"] > 0
+
+
+def test_compare_scenarios_names_the_holding_that_shortens_the_window():
+    px = _bench_prices()
+    px.loc[px.index[:400], "CCC"] = np.nan                  # CCC "listed" 400 days in
+    last = _px(px.iloc[-1].to_dict())
+    snaps = {"old": V.scenario_snapshot([{"symbol": "AAA", "quantity": 1}], price_fn=last),
+             "young": V.scenario_snapshot([{"symbol": "AAA", "quantity": 1}, {"symbol": "CCC", "quantity": 1}],
+                                          price_fn=last)}
+    c = V.compare_scenarios(snaps, px, lookback=252 * 40)    # "Max"
+    assert c.risks["old"].stats["start"] < c.risks["young"].stats["start"]
+    assert c.limited_by["young"][0] == "CCC" and c.limited_by["old"][0] == "AAA"
+    assert len(c.growth) == c.risks["young"].stats["days"]   # chart cut to the shared dates

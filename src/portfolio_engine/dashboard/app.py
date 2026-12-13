@@ -2644,6 +2644,286 @@ def withdraw_section(px: pd.DataFrame, choices: dict[str, tuple[str, float, floa
             }, hide_index=True, width="stretch")
 
 
+# ---------------------------------------------------------------- what-if (hypothetical holdings)
+
+REAL, DRAFT = "My holdings", "Draft"
+WI_COLS = ["symbol", "type", "quantity"]
+WI_STATS = {   # key -> (label, formatter, higher is better? None = neither)
+    "total value": ("Total value", money, None),
+    "annual return": ("Yearly return", lambda v: f"{v:.1%}", True),
+    "annual vol": ("Volatility", lambda v: f"{v:.1%}", False),
+    "sharpe": ("Sharpe ratio", lambda v: f"{v:.2f}", True),
+    "sortino": ("Sortino ratio", lambda v: f"{v:.2f}", True),
+    "max drawdown": ("Worst drop", lambda v: f"{v:.1%}", True),
+    "beta": ("Beta", lambda v: f"{v:.2f}", None),
+    "alpha": ("Alpha", lambda v: f"{v:+.1%}", True),
+    "tracking error": ("Tracking error", lambda v: f"{v:.1%}", None),
+    "var_1d": ("Bad day (95% VaR)", lambda v: f"{v:.2%}", False),
+    "effective bets": ("Effective bets", lambda v: f"{v:.1f}", True),
+}
+
+
+def _wi_load(rows: list[dict], cash: float, name: str = "") -> None:
+    """Put rows in the editor. Bumping the version gives the editor a fresh key, so it
+    shows the new rows instead of keeping its own edits of the old ones."""
+    ss = st.session_state
+    ss.wi_base = pd.DataFrame(rows, columns=WI_COLS)
+    ss.wi_cash, ss.wi_name = float(cash), name
+    ss.wi_ver = ss.get("wi_ver", 0) + 1
+
+
+def _wi_price_fn(real):
+    """Price shares like the rest of the dashboard: your holdings file's own prices
+    (live quotes, or its `prices:` overrides) where it has them, live quotes otherwise."""
+    known = real.prices if real else {}
+
+    def price(instruments):
+        out = {i.key: known[i.key] for i in instruments if known.get(i.key)}
+        rest = [i for i in instruments if i.key not in out]
+        if rest:
+            try:
+                out.update(_quote_prices(rest))
+            except Exception:          # offline / yfinance missing: unpriced rows are reported, not fatal
+                pass
+        return out
+    return price
+
+
+def _wi_color(name: str, order: list[str]) -> str:
+    if name == REAL:
+        return SERIES[0]
+    if name == DRAFT:
+        return SERIES[1]
+    return SERIES[2 + order.index(name) % (len(SERIES) - 2)]
+
+
+def whatif_tab() -> None:
+    ss = st.session_state
+    if "wi_scen" not in ss:
+        try:
+            ss.wi_scen = V.load_scenarios()
+        except Exception as e:      # malformed file: start fresh rather than break the tab
+            st.warning(f"Could not read `{V.SCENARIO_FILE}`: {e}")
+            ss.wi_scen = {}
+    try:
+        real, _, _ = read_holdings()
+    except Exception:
+        real = None
+    if "wi_base" not in ss or list(ss.wi_base.columns) != WI_COLS:     # also resets a draft from before shares
+        _wi_load(V.snapshot_rows(real) if real else [], real.cash if real else 0.0)
+    price_fn = _wi_price_fn(real)
+
+    st.caption("Build hypothetical portfolios and compare them with your real holdings on the same history. "
+               "Enter shares; they're priced at the latest quote (delayed about 15 minutes). "
+               f"Saved to `{V.SCENARIO_FILE}` "
+               "on this computer; your holdings file is never touched and nothing is traded.")
+
+    left, right = st.columns([3, 2], gap="large")
+    with right:
+        st.markdown("##### Start from")
+        b1, b2 = st.columns(2)
+        if b1.button("My holdings", width="stretch", disabled=real is None,
+                     help="Copy today's holdings and cash, then change what you like."):
+            _wi_load(V.snapshot_rows(real), real.cash)
+            st.rerun()
+        if b2.button("Blank", width="stretch"):
+            _wi_load([], 0.0)
+            st.rerun()
+        if ss.wi_scen:
+            pick = st.selectbox("Saved scenario", list(ss.wi_scen), index=None, placeholder="Open a saved one…")
+            if pick and st.button(f"Open “{pick}”", width="stretch"):
+                s = ss.wi_scen[pick]
+                _wi_load(s["positions"], s["cash"], pick)
+                st.rerun()
+
+    ver = ss.wi_ver
+    with left:
+        st.markdown("##### Draft" + (f" (from “{ss.wi_name}”)" if ss.wi_name else ""))
+        edited = st.data_editor(
+            ss.wi_base, key=f"wi_ed_{ver}", num_rows="dynamic", hide_index=True, width="stretch",
+            column_config={
+                "symbol": st.column_config.TextColumn("Symbol", required=True,
+                                                      help="Ticker as Yahoo Finance knows it, e.g. VTI or BRK.B."),
+                "type": st.column_config.SelectboxColumn("Type", options=list(V.SCENARIO_TYPES),
+                                                         default="Stock / ETF", required=True),
+                "quantity": st.column_config.NumberColumn("Shares", min_value=0.0, step=0.0001, format="plain",
+                                                          required=True, help="Fractional shares are fine."),
+            })
+        cash = st.number_input("Cash", min_value=0.0, value=float(ss.wi_cash), step=100.0, format="%.2f",
+                               key=f"wi_cash_{ver}")
+    draft_rows = [r for r in edited.to_dict("records") if r.get("symbol") and (r.get("quantity") or 0) > 0]
+    draft = V.scenario_snapshot(draft_rows, cash, price_fn)
+    invested = sum(p.value for p in draft.positions.values())
+    with left:
+        if draft.positions:
+            priced = pd.DataFrame([{"symbol": p.instrument.symbol, "shares": p.quantity,
+                                    "price": p.price or np.nan, "value $": p.value or np.nan,
+                                    "weight": p.value / invested if invested else np.nan}
+                                   for p in draft.positions.values()])
+            with st.expander(f"Priced: {money(invested)} invested + {money(draft.cash)} cash = "
+                             f"{money(invested + draft.cash)}"):
+                st.dataframe(priced.style.format({"shares": "{:,.4f}", "price": "${:,.2f}", "value $": "${:,.2f}",
+                                                  "weight": "{:.1%}"}, na_rep="no price"),
+                             hide_index=True, width="stretch")
+        unpriced = [p.instrument.symbol for p in draft.positions.values() if not p.price]
+        if unpriced:
+            st.warning(f"No current price for {', '.join(unpriced)}: check the symbol. Left out of the numbers.")
+        st.caption("Add a row at the bottom; select rows to delete them.")
+
+    with right:
+        st.markdown("##### Save draft")
+        nm = st.text_input("Name", value=ss.wi_name, key=f"wi_nm_{ver}", placeholder="e.g. Add bonds",
+                           label_visibility="collapsed").strip()
+        s1, s2 = st.columns(2)
+        if s1.button("Save", type="primary", width="stretch", disabled=not nm or not draft.positions):
+            ss.wi_scen[nm] = {"cash": draft.cash, "positions": [{k: r[k] for k in WI_COLS} for r in draft_rows]}
+            V.save_scenarios(ss.wi_scen)
+            ss.wi_name = nm
+            st.toast(f"Saved “{nm}”")
+            st.rerun()                     # so the saved-scenario picker above lists it
+        if s2.button("Delete", width="stretch", disabled=nm not in ss.wi_scen):
+            del ss.wi_scen[nm]
+            V.save_scenarios(ss.wi_scen)
+            st.toast(f"Deleted “{nm}”")
+            st.rerun()
+
+    st.divider()
+    saved = list(ss.wi_scen)
+    options = ([REAL] if real else []) + [DRAFT] + saved
+    c1, c2, c3, c4 = st.columns([3, 1, 1, 1], vertical_alignment="bottom")
+    chosen = c1.multiselect("Compare", options, default=[o for o in (REAL, DRAFT) if o in options],
+                            help="Draft is what's in the editor right now, saved or not.")
+    bench = c2.text_input("Benchmark", "SPY", key="wi_bench").strip().upper() or "SPY"
+    years = c3.selectbox("Measure over", [1, 2, 3, 5, 10, 15, 20, 0], index=2, key="wi_years",
+                         format_func=lambda y: f"{y} years" if y else "Max",
+                         help="Max goes back as far as every holding in a portfolio has prices.")
+    with_cash = c4.toggle("Count cash", value=True, key="wi_with_cash",
+                          help="On: cash is a zero-risk holding, so it calms every number. Off: invested dollars only.")
+
+    snaps = {}
+    for n in chosen:
+        if n == REAL:
+            snaps[n] = real
+        elif n == DRAFT:
+            snaps[n] = draft
+        else:
+            snaps[n] = V.scenario_snapshot(ss.wi_scen[n]["positions"], ss.wi_scen[n]["cash"], price_fn)
+    snaps = {n: s for n, s in snaps.items() if s.positions}
+    if not snaps:
+        st.info("Add at least one holding to the draft, or pick a portfolio to compare.")
+        return
+
+    symbols = sorted({sym for s in snaps.values() for sym in V.holdings_symbols(s)})
+    start = f"{pd.Timestamp.today().year - years - 1}-01-01" if years else "1990-01-01"
+    try:
+        prices, missing = cached_holdings_prices(tuple(symbols), bench, start)
+        cmp = V.compare_scenarios(snaps, prices, benchmark=bench, lookback=252 * (years or 40),
+                                  include_cash=with_cash)
+    except (DataError, ImportError, ValueError) as e:
+        st.error(str(e))
+        return
+    if missing:
+        st.warning(f"No price history for {', '.join(missing)}: check the spelling. Those rows are left out.")
+    for n, why in cmp.failed.items():
+        st.warning(f"{n}: {why}")
+    if not cmp.risks:
+        return
+    names = list(cmp.risks)
+    color = {n: _wi_color(n, saved) for n in names}
+
+    # Headline: first non-real portfolio vs. the real one
+    base = REAL if REAL in names else None
+    others = [n for n in names if n != base]
+    if base and others:
+        if len(others) > 1:
+            h1, h2 = st.columns([1, 2], vertical_alignment="bottom")
+            focus = h1.selectbox("Highlight", others, key="wi_focus", label_visibility="collapsed")
+            h2.markdown(f"##### vs. {base}")
+        else:
+            focus = others[0]
+            st.markdown(f"##### {focus} vs. {base}")
+        a, b = cmp.stats.loc[focus], cmp.stats.loc[base]
+        cols = st.columns(6)
+        for col, k in zip(cols, ["annual return", "annual vol", "sharpe", "max drawdown", "beta", "effective bets"]):
+            label, fmt, better = WI_STATS[k]
+            d = a[k] - b[k]
+            dtxt = (f"{d:+.2f}" if k in ("sharpe", "beta", "effective bets") else f"{d * 100:+.1f} pts")
+            if dtxt.lstrip("+-").startswith(("0.00", "0.0 ")):
+                dtxt = None              # rounds to zero: no arrow
+            tile(col, label, fmt(a[k]), delta=dtxt,
+                 delta_color="off" if better is None else ("normal" if better else "inverse"),
+                 help=f"{base}: {fmt(b[k])}")
+
+    tbl = pd.DataFrame({WI_STATS[k][0]: [WI_STATS[k][1](cmp.stats.loc[n, k]) if pd.notna(cmp.stats.loc[n, k]) else "—"
+                                         for n in names] for k in cmp.stats.columns}, index=names).T
+    tbl.index.name = f"vs. {bench}"
+    st.dataframe(tbl, width="stretch", height=35 * (len(tbl) + 1) + 3)     # every row, no inner scroll
+    windows = {n: (hr.stats["start"], hr.stats["end"]) for n, hr in cmp.risks.items()}
+    note = ("Each is measured on daily returns with its weights held fixed, back to the youngest holding's "
+            "first price. ")
+    if len(set(windows.values())) > 1:
+        note += "Windows differ: " + "; ".join(f"{n} from {s:%b %Y}" for n, (s, _) in windows.items()) + ". "
+    short = {n: v for n, v in cmp.limited_by.items()
+             if not years or v[1] > pd.Timestamp.today() - pd.DateOffset(years=years) + pd.Timedelta(days=30)}
+    if short:
+        note += ("Starts where the youngest holding's prices start: " if not years else
+                 "Shorter than you picked, because of the youngest holding: ") + "; ".join(
+            f"{n}: {sym}, from {d:%b %Y}" for n, (sym, d) in short.items()) + ". "
+    st.caption(note + "Effective bets = how many equally risky holdings the risk is really spread over. "
+               "Past behaviour, not a forecast.")
+
+    left, right = st.columns(2)
+    g = cmp.growth
+    fig = go.Figure()
+    fig.add_scatter(x=g.index, y=g[bench], name=bench, mode="lines", line=dict(width=1.5, color=NEUTRAL, dash="dot"),
+                    hovertemplate=f"{bench}: %{{y:$.2f}}<extra></extra>")
+    for n in names:
+        fig.add_scatter(x=g.index, y=g[n], name=n, mode="lines", line=dict(width=2, color=color[n]),
+                        hovertemplate=f"{n}: %{{y:$.2f}}<extra></extra>")
+    log = float(g.max().max()) / max(float(g.min().min()), 1e-9) > 5    # big growth: equal height per doubling
+    fig.update_layout(title="Growth of $1, same start for all" + (" (log scale)" if log else ""),
+                      hovermode="x unified")
+    style(fig, height=380).update_yaxes(tickprefix="$")
+    if log:
+        lo, hi = float(g.min().min()), float(g.max().max())
+        ticks = [m * 10 ** e for e in range(-1, 6) for m in (1, 2, 5) if lo / 1.5 <= m * 10 ** e <= hi * 1.5]
+        fig.update_yaxes(type="log", tickvals=ticks, ticktext=[f"${t:,g}" for t in ticks], tickprefix="")
+    chart(fig, left)
+
+    s = cmp.stats
+    fig = go.Figure()
+    for n in names:
+        fig.add_scatter(x=[s.loc[n, "annual vol"]], y=[s.loc[n, "annual return"]], mode="markers+text", name=n,
+                        text=[n], textposition="top center", textfont=dict(size=11), showlegend=False,
+                        marker=dict(size=13, color=color[n], line=dict(width=2, color=PAGE)),
+                        hovertemplate=f"{n}<br>Volatility %{{x:.1%}}<br>Yearly return %{{y:.1%}}<extra></extra>")
+    hr0 = next(iter(cmp.risks.values()))
+    fig.add_scatter(x=[hr0.stats["benchmark vol"]], y=[hr0.stats["benchmark return"]], mode="markers+text",
+                    text=[bench], textposition="top center", textfont=dict(size=11), showlegend=False,
+                    marker=dict(size=10, color=NEUTRAL, symbol="diamond"),
+                    hovertemplate=f"{bench}<br>Volatility %{{x:.1%}}<br>Yearly return %{{y:.1%}}<extra></extra>")
+    fig.update_layout(title="Return vs. volatility (up and to the left is better)")
+    style(fig, pct_y=True, height=380)
+    fig.update_xaxes(title_text="Volatility", tickformat=".0%", showgrid=True)
+    chart(fig, right)
+
+    w = cmp.weights
+    fig = go.Figure()
+    for n in names:
+        fig.add_bar(x=w.index, y=w[n], name=n, marker_color=color[n],
+                    hovertemplate=f"{n} · %{{x}}: %{{y:.1%}}<extra></extra>")
+    fig.update_layout(title="Share of dollars by holding", barmode="group", bargap=0.3, bargroupgap=0.06)
+    chart(style(fig, pct_y=True, height=360))
+
+    with st.expander("Per-holding risk for each portfolio"):
+        for n in names:
+            st.markdown(f"**{n}**")
+            t = cmp.risks[n].table
+            st.dataframe(t.style.format({"value $": "${:,.2f}", "weight": "{:.1%}", "annual vol": "{:.1%}",
+                                         f"beta to {bench}": "{:.2f}", f"corr to {bench}": "{:.2f}",
+                                         "risk share": "{:.1%}"}, na_rep="—"), hide_index=True, width="stretch")
+
+
 # ---------------------------------------------------------------- predictions tab
 
 @st.cache_data(show_spinner="Listing every company in the universe…", ttl=6 * 3600)
@@ -2756,8 +3036,8 @@ h3.selectbox("Refresh every", [15, 30, 60, 300], index=1, key="live_every",
              format_func=lambda s: f"{s}s" if s < 60 else f"{s // 60} min",
              disabled=not st.session_state.get("live_on", True))
 st.caption("Local and view-only. Runs on 127.0.0.1; there is no button that places orders.")
-tab_m, tab_p, tab_r, tab_k, tab_e, tab_s, tab_c, tab_d, tab_a = st.tabs(
-    ["Market", "Predictions", "Research", "Holdings risk", "Exposure", "Sector stress", "Contribute", "Demo", "Account"])
+tab_m, tab_p, tab_r, tab_k, tab_w, tab_e, tab_s, tab_c, tab_d, tab_a = st.tabs(
+    ["Market", "Predictions", "Research", "Holdings risk", "What-if", "Exposure", "Sector stress", "Contribute", "Demo", "Account"])
 with tab_m:
     market_tab()
 with tab_p:
@@ -2766,6 +3046,8 @@ with tab_r:
     research_tab()
 with tab_k:
     risk_tab()
+with tab_w:
+    whatif_tab()
 with tab_e:
     exposure_tab()
 with tab_s:

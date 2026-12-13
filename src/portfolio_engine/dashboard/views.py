@@ -520,6 +520,135 @@ def fetch_holdings_prices(symbols: list[str], benchmark: str, start: str) -> tup
     return pd.concat(frames, axis=1), missing
 
 
+# ------------------------------------------------------------------ hypothetical holdings
+
+SCENARIO_FILE = "holdings.scenarios.yaml"     # matches holdings*.yaml: git-ignored and blocked by the commit check
+SCENARIO_TYPES = {"Stock / ETF": "STK", "Crypto": "CRYPTO", "Mutual fund": "FUND"}
+
+
+def snapshot_rows(snap: Snapshot) -> list[dict]:
+    """A snapshot as editable rows of shares per holding (largest dollar value first)."""
+    from ..models import AssetType
+    label = {AssetType(v): k for k, v in SCENARIO_TYPES.items()}
+    held = sorted((p for p in snap.positions.values() if p.quantity > 0), key=lambda p: -p.value)
+    return [{"symbol": p.instrument.symbol, "type": label.get(p.instrument.asset_type, "Stock / ETF"),
+             "quantity": p.quantity} for p in held]
+
+
+def scenario_snapshot(rows: list[dict], cash: float = 0.0, price_fn=None) -> Snapshot:
+    """A hypothetical account from rows of {symbol, type, quantity}.
+
+    `price_fn(instruments) -> {instrument key: price}` prices the shares (the
+    dashboard passes live quotes; tests pass a dict lookup). A holding it can't
+    price gets $0, which `holdings_risk` reports as "no current price". Blank or
+    non-positive rows are skipped; a symbol listed twice is added together."""
+    from ..models import AssetType, Instrument, Position
+    positions: dict[str, Position] = {}
+    for r in rows:
+        sym = str(r.get("symbol") or "").strip().upper()
+        qty = r.get("quantity")
+        if not sym or qty is None or not np.isfinite(float(qty)) or float(qty) <= 0:
+            continue
+        inst = Instrument(sym, AssetType(SCENARIO_TYPES.get(r.get("type") or "", "STK")))
+        if inst.key in positions:
+            positions[inst.key].quantity += float(qty)
+        else:
+            positions[inst.key] = Position(inst, float(qty), 0.0)
+    prices = price_fn([p.instrument for p in positions.values()]) if price_fn and positions else {}
+    for k, p in positions.items():
+        p.price = float(prices.get(k, 0.0))
+    return Snapshot(cash=max(float(cash or 0), 0.0), positions=positions,
+                    prices={k: p.price for k, p in positions.items() if p.price > 0})
+
+
+def load_scenarios(path: str | Path = SCENARIO_FILE) -> dict[str, dict]:
+    """{name: {"cash": float, "positions": [{symbol, type, quantity}]}}; empty if no file yet."""
+    import yaml
+    p = Path(path)
+    if not p.exists():
+        return {}
+    raw = yaml.safe_load(p.read_text()) or {}
+    out = {}
+    for name, s in raw.items():
+        s = s or {}
+        out[str(name)] = {"cash": float(s.get("cash", 0) or 0),
+                          "positions": [{"symbol": str(r.get("symbol", "")).upper(),
+                                         "type": r.get("type", "Stock / ETF"),
+                                         "quantity": float(r.get("quantity", 0) or 0)}
+                                        for r in s.get("positions") or []]}
+    return out
+
+
+def save_scenarios(scenarios: dict[str, dict], path: str | Path = SCENARIO_FILE) -> None:
+    import yaml
+    body = {name: {"cash": round(float(s["cash"]), 2),
+                   "positions": [{"symbol": r["symbol"], "type": r["type"], "quantity": round(float(r["quantity"]), 8)}
+                                 for r in s["positions"]]}
+            for name, s in scenarios.items()}
+    Path(path).write_text("# Hypothetical holdings from the dashboard's What-if tab (git-ignored).\n"
+                          + yaml.safe_dump(body, sort_keys=False))
+
+
+@dataclass
+class ScenarioComparison:
+    risks: dict[str, HoldingsRisk]   # one per portfolio that could be measured
+    failed: dict[str, str]           # portfolio -> why it couldn't be measured
+    stats: pd.DataFrame              # portfolios x headline numbers
+    growth: pd.DataFrame             # growth of $1 per portfolio, plus the benchmark
+    weights: pd.DataFrame            # symbol x portfolio share of dollars (cash included when counted)
+    limited_by: dict                 # portfolio -> (symbol, first date) of the holding that set its start
+
+
+COMPARE_STATS = ["total value", "annual return", "annual vol", "sharpe", "sortino", "max drawdown",
+                 "beta", "alpha", "tracking error", "var_1d", "effective bets"]
+
+
+def compare_scenarios(snaps: dict[str, Snapshot], prices: pd.DataFrame, *, benchmark: str = "SPY",
+                      lookback: int = 756, include_cash: bool = True) -> ScenarioComparison:
+    """Measure several portfolios on the same price window so their numbers line up.
+
+    Each is run through `holdings_risk`; then every growth curve is cut to the
+    dates all of them share, so a portfolio holding a young stock doesn't get
+    a different (shorter) history than the rest."""
+    risks, failed = {}, {}
+    for name, snap in snaps.items():
+        try:
+            risks[name] = holdings_risk(snap, prices, benchmark=benchmark, lookback=lookback,
+                                        include_cash=include_cash)
+        except ValueError as e:
+            failed[name] = str(e)
+    rows = {}
+    for name, hr in risks.items():
+        s = dict(hr.stats)
+        s["total value"] = hr.total_value
+        s["effective bets"] = effective_bets(hr.table.set_index("symbol")["risk share"])
+        rows[name] = {k: s.get(k, np.nan) for k in COMPARE_STATS}
+    stats = pd.DataFrame.from_dict(rows, orient="index", columns=COMPARE_STATS)
+
+    growth = pd.DataFrame({n: hr.growth["Your holdings"] for n, hr in risks.items()})
+    if risks:
+        bench = next(iter(risks.values())).growth[benchmark]
+        growth = growth.dropna()
+        if not growth.empty:                                  # every line starts at $1 on the shared first day
+            growth = growth / growth.iloc[0]
+            growth[benchmark] = bench.loc[growth.index] / bench.loc[growth.index[0]]
+
+    weights = pd.DataFrame({n: hr.table.set_index("symbol")["weight"] for n, hr in risks.items()}).fillna(0.0)
+    if not weights.empty:
+        weights = weights.loc[weights.max(axis=1).sort_values(ascending=False).index]
+    # A holding with less history than the window shortens it for the whole portfolio (the
+    # covariance needs every holding on every day). Name the one that set each start date.
+    limited_by = {}
+    for name, hr in risks.items():
+        to_price = {p.instrument.symbol: _price_symbol(p.instrument) for p in snaps[name].positions.values()}
+        held = [s for s in hr.table["symbol"] if s in to_price]
+        firsts = {s: prices[to_price[s]].first_valid_index() for s in held}
+        sym = max(firsts, key=firsts.get) if firsts else None
+        if sym is not None and firsts[sym] >= hr.stats["start"] - pd.Timedelta(days=7):
+            limited_by[name] = (sym, firsts[sym])
+    return ScenarioComparison(risks, failed, stats, growth, weights, limited_by)
+
+
 # ------------------------------------------------------------------ diversification what-ifs
 
 # Broad, liquid building blocks from different asset classes and sectors. These are
