@@ -761,3 +761,19 @@ def sell_timing_view(prices: pd.DataFrame, symbols: list[str], *, years: int, ru
     held = tab[tab.strategy == "Never sell"].set_index("symbol")["return"]
     tab["vs never sell"] = tab["return"] - tab["symbol"].map(held)
     return SellTimingView(hind.reset_index(), tab, px, start, end, excluded)
+
+
+# ------------------------------------------------------------------ predictions
+
+def prediction_rows(prices: pd.DataFrame, universe: pd.DataFrame, weights: dict[str, float],
+                    horizon: int = 21) -> tuple[pd.DataFrame, dict]:
+    """The forecast table for every stock with a year of history, labelled with each
+    company's name and sector. `universe` has symbol / name / sector columns."""
+    table, info = A.forecast_table(prices, weights, horizon=horizon)
+    if table.empty:
+        return table, info
+    labels = universe.drop_duplicates("symbol").set_index("symbol")[["name", "sector"]]
+    out = table.join(labels, how="left")
+    out[["name", "sector"]] = out[["name", "sector"]].fillna("")
+    out.index.name = "symbol"
+    return out.reset_index(), info

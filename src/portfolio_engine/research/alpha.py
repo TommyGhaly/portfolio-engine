@@ -45,10 +45,10 @@ def zscore(scores: pd.DataFrame, winsor: float = 3.0) -> pd.DataFrame:
     return scores.sub(mu, axis=0).div(sd, axis=0).clip(-winsor, winsor)
 
 
-def combine(prices: pd.DataFrame, weights: dict[str, float]) -> pd.DataFrame:
+def combine(prices: pd.DataFrame, weights: dict[str, float], winsor: float = 3.0) -> pd.DataFrame:
     """Blend several z-scored signals into one composite alpha."""
     total = sum(abs(w) for w in weights.values()) or 1.0
-    parts = [zscore(SIGNALS[name](prices)) * (w / total) for name, w in weights.items()]
+    parts = [zscore(SIGNALS[name](prices), winsor) * (w / total) for name, w in weights.items()]
     return sum(parts).where(sum(p.notna() for p in parts) > 0)
 
 
@@ -98,3 +98,61 @@ def expected_returns_from_alpha(alpha_row: pd.Series, vol: pd.Series, ic: float 
     Turns a unitless score into a return forecast an optimizer can use, and keeps
     it small, which matches how weak real signals are."""
     return (ic * vol * alpha_row).fillna(0.0)
+
+
+# ------------------------------------------------------------------ forecasts for a whole universe
+
+def measured_ic(prices: pd.DataFrame, weights: dict[str, float], horizon: int = 21,
+                step: int = 5) -> dict[str, float]:
+    """How well the composite signal has ranked THIS universe in the past.
+
+    Sampled every `step` days for speed; the t-stat accounts for overlapping horizons."""
+    sampled_idx = prices.index[::step]
+    sig = combine(prices, weights).reindex(sampled_idx)
+    h = max(1, horizon // step)
+    ic = information_coefficient(sig, prices.reindex(sampled_idx), horizon=h)
+    return ic_summary(ic, overlap=h)
+
+
+def forecast_table(prices: pd.DataFrame, weights: dict[str, float], horizon: int = 21,
+                   ic: float | None = None, min_history: int = 260) -> tuple[pd.DataFrame, dict]:
+    """Rank every stock in `prices` on today's composite signal and turn the rank into a
+    forecast of its return RELATIVE to the universe over the next `horizon` trading days.
+
+    Forecast = IC × (volatility over the horizon) × z-score  (Grinold's rule).
+    If `ic` is None it is measured from this universe's own history and floored at 0:
+    a signal that hasn't worked here gets forecasts of ~0 instead of confident noise.
+
+    Ranked by the capped score, ties broken by the uncapped `raw_score`.
+    Returns (table, info). Stocks with less than `min_history` days of prices are left
+    out, since 12-1 momentum and the 200-day trend need about a year to be defined."""
+    enough = prices.notna().sum() >= min_history
+    px = prices.loc[:, enough].ffill()
+    info = {"universe": int(prices.shape[1]), "scored": 0, "dropped_short_history": int((~enough).sum()),
+            "horizon": horizon, "asof": px.index[-1] if len(px) else None}
+    if px.shape[1] < 3:
+        return pd.DataFrame(), info
+
+    if ic is None:
+        q = measured_ic(px, weights, horizon)
+        info.update({f"hist_{k}": v for k, v in q.items()})
+        ic = max(0.0, q["mean_ic"]) if np.isfinite(q["mean_ic"]) else 0.0
+    info["ic_used"] = float(ic)
+
+    parts = {name: zscore(SIGNALS[name](px)).iloc[-1] for name in weights}
+    z = combine(px, weights).iloc[-1]
+    # Clipping at ±3 keeps one outlier from dominating the blend, but it also ties
+    # every extreme stock at exactly +3 / -3. The unclipped blend breaks those ties.
+    raw = combine(px, weights, winsor=np.inf).iloc[-1]
+    daily_vol = px.pct_change(fill_method=None).iloc[-63:].std()
+    horizon_vol = daily_vol * np.sqrt(horizon)
+
+    out = pd.DataFrame({"score": z, "raw_score": raw, **{f"z_{k}": v for k, v in parts.items()},
+                        "vol_ann": daily_vol * np.sqrt(252),
+                        "forecast": (ic * horizon_vol * z)})
+    out = out.dropna(subset=["score"]).sort_values(["score", "raw_score"], ascending=False)
+    out.index.name = "symbol"
+    out.insert(0, "rank", np.arange(1, len(out) + 1))
+    out.insert(1, "percentile", 1 - (out["rank"] - 1) / max(1, len(out) - 1))
+    info["scored"] = int(len(out))
+    return out, info

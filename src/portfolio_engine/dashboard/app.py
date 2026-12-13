@@ -2644,6 +2644,110 @@ def withdraw_section(px: pd.DataFrame, choices: dict[str, tuple[str, float, floa
             }, hide_index=True, width="stretch")
 
 
+# ---------------------------------------------------------------- predictions tab
+
+@st.cache_data(show_spinner="Listing every company in the universe…", ttl=6 * 3600)
+def cached_universe(name: str) -> pd.DataFrame:
+    from portfolio_engine import market as M
+    return M.universe(name)
+
+
+@st.cache_data(show_spinner="Downloading 5 years of prices for every company (about 20–40 s)…", ttl=6 * 3600)
+def cached_universe_prices(symbols: tuple[str, ...]) -> pd.DataFrame:
+    from portfolio_engine import market as M
+    return M.chunked_history(list(symbols), "5y")
+
+
+@st.cache_data(show_spinner="Ranking every stock and checking past accuracy…", ttl=6 * 3600)
+def cached_predictions(prices: pd.DataFrame, universe: pd.DataFrame, weights: tuple, horizon: int):
+    return V.prediction_rows(prices, universe, dict(weights), horizon)
+
+
+def predictions_tab() -> None:
+    from portfolio_engine import market as M
+    st.markdown("#### Rank every stock on the alpha signals")
+    st.caption("Scores each company against all the others on price signals, then checks how well that "
+               "ranking has predicted the next month on these same stocks. Research output, not advice: "
+               "a forecast here is a return *relative to the other stocks*, not a prediction that a stock will rise.")
+    c1, c2, c3 = st.columns([2, 3, 1], vertical_alignment="bottom")
+    uni_name = c1.selectbox("Universe", list(M.UNIVERSES), index=1, key="pred_universe",
+                            format_func={"sp500": "S&P 500 (~500 stocks)", "sp1500": "S&P 1500 (~1,500 stocks)"}.get,
+                            help="S&P 1500 adds mid and small caps to the S&P 500.")
+    sigs = c2.multiselect("Signals (equal weight)", list(SIGNAL_NAME), default=["momentum"],
+                          format_func=lambda k: SIGNAL_NAME[k], key="pred_signals")
+    horizon = c3.selectbox("Horizon", [5, 21, 63], index=1, key="pred_horizon",
+                           format_func=lambda d: {5: "1 week", 21: "1 month", 63: "3 months"}[d])
+    if not sigs:
+        st.info("Pick at least one signal.")
+        return
+    if not st.session_state.get("pred_run"):
+        st.caption("Scoring ~1,500 stocks downloads 5 years of prices for each, so it runs only when you ask.")
+        if st.button("Score the universe", type="primary", key="pred_go"):
+            st.session_state["pred_run"] = True
+            st.rerun()
+        return
+
+    try:
+        uni = cached_universe(uni_name)
+        px = cached_universe_prices(tuple(uni["symbol"]))
+    except Exception as e:
+        st.error(f"Could not load the universe: {e}")
+        return
+    table, info = cached_predictions(px, uni, tuple((s, 1.0) for s in sigs), horizon)
+    if table.empty:
+        st.warning("Fewer than 3 stocks had a year of price history, so there is nothing to rank.")
+        return
+
+    m1, m2, m3, m4 = st.columns(4)
+    tile(m1, "Stocks scored", f"{info['scored']:,}",
+         help=f"{info['dropped_short_history']} skipped for having under a year of prices.")
+    tile(m2, "Past ranking accuracy (IC)", f"{info.get('hist_mean_ic', float('nan')):.3f}",
+         help="Rank correlation between the score and the following returns on these stocks, "
+              "averaged over the past ~4 years. 0.05 is useful; 0 is a coin flip.")
+    tile(m3, "Confidence (t)", f"{info.get('hist_t_stat', float('nan')):.1f}",
+         help="Above 2 means the accuracy is unlikely to be luck.")
+    tile(m4, "Right direction", f"{info.get('hist_hit_rate', float('nan')):.0%}",
+         help="Share of past readings where the ranking was better than random.")
+    t = info.get("hist_t_stat", 0.0)
+    if info["ic_used"] == 0:
+        st.warning("These signals have **not** ranked these stocks well in the past, so every forecast is "
+                   "shrunk to 0%. The order below is what the signals say, but history gives no reason to trust it.")
+    elif not np.isfinite(t) or abs(t) < 2:
+        st.info("The ranking has been slightly better than random, but not by enough to rule out luck "
+                "(t below 2). Forecasts are shrunk to match that weak record.")
+
+    q = st.text_input("Find a stock", key="pred_q", placeholder="Ticker or company name").strip()
+    show = table
+    if q:
+        hit = table["symbol"].str.contains(q, case=False, regex=False) | \
+            table["name"].str.contains(q, case=False, regex=False)
+        show = table[hit]
+    zcols = [c for c in table.columns if c.startswith("z_")]
+    cols = ["rank", "symbol", "name", "sector", "percentile", "score", "raw_score", "forecast", "vol_ann"] + zcols
+    fmt = {"score": "{:+.2f}", "raw_score": "{:+.2f}", "forecast": "{:+.2%}", "vol_ann": "{:.0%}", **{c: "{:+.2f}" for c in zcols}}
+    hz = {5: "1 week", 21: "1 month", 63: "3 months"}[horizon]
+    st.dataframe(show[cols].style.format(fmt), hide_index=True, width="stretch", height=560,
+                 column_config={
+                     "percentile": st.column_config.ProgressColumn(
+                         "Percentile", min_value=0, max_value=1, format="percent",
+                         help="Share of the universe this stock ranks above."),
+                     "score": st.column_config.Column(
+                         "Score", help="Blended z-score, capped at ±3: 0 is average, +2 is near the top."),
+                     "raw_score": st.column_config.Column(
+                         "Uncapped", help="The same score without the ±3 cap. Only used to order stocks "
+                                          "tied at the cap; the forecast uses the capped score."),
+                     "forecast": st.column_config.Column(
+                         f"vs. others, next {hz}",
+                         help="Expected return relative to the universe = past IC × volatility × score."),
+                     "vol_ann": st.column_config.Column("Volatility", help="Annualized, last 3 months."),
+                     **{c: st.column_config.Column(SIGNAL_NAME[c[2:]].split(" (")[0]) for c in zcols},
+                 })
+    st.download_button("Download all rows (CSV)", table.to_csv(index=False).encode(),
+                       file_name=f"predictions_{uni_name}_{info['asof']:%Y-%m-%d}.csv", mime="text/csv")
+    st.caption(f"As of {info['asof']:%Y-%m-%d}. Past accuracy uses today's members of the index, so stocks "
+               "that were dropped or went bankrupt are missing (survivorship bias), which tends to flatter it.")
+
+
 h1, h2, h3 = st.columns([5, 1, 1], vertical_alignment="bottom")
 h1.title("Portfolio Engine")
 h2.toggle("Live prices", value=True, key="live_on",
@@ -2652,10 +2756,12 @@ h3.selectbox("Refresh every", [15, 30, 60, 300], index=1, key="live_every",
              format_func=lambda s: f"{s}s" if s < 60 else f"{s // 60} min",
              disabled=not st.session_state.get("live_on", True))
 st.caption("Local and view-only. Runs on 127.0.0.1; there is no button that places orders.")
-tab_m, tab_r, tab_k, tab_e, tab_s, tab_c, tab_d, tab_a = st.tabs(
-    ["Market", "Research", "Holdings risk", "Exposure", "Sector stress", "Contribute", "Demo", "Account"])
+tab_m, tab_p, tab_r, tab_k, tab_e, tab_s, tab_c, tab_d, tab_a = st.tabs(
+    ["Market", "Predictions", "Research", "Holdings risk", "Exposure", "Sector stress", "Contribute", "Demo", "Account"])
 with tab_m:
     market_tab()
+with tab_p:
+    predictions_tab()
 with tab_r:
     research_tab()
 with tab_k:

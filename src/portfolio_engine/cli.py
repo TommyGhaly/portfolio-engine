@@ -452,7 +452,7 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_halt(args)
         if args.cmd == "resume":
             return cmd_resume(args)
-        if args.cmd in ("backtest", "simulate", "optimize"):
+        if args.cmd in ("backtest", "simulate", "optimize", "predict"):
             return cmd_research(args)
         if args.cmd == "dashboard":
             return cmd_dashboard(args)

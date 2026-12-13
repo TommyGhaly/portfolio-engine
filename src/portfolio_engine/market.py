@@ -196,6 +196,50 @@ def bulk_history(symbols: list[str], period: str = "1y") -> pd.DataFrame:
     return close.ffill()
 
 
+UNIVERSES = {
+    "sp500": "S&P 500 (~500 large caps, via the 11 sector funds)",
+    "sp1500": "S&P Composite 1500 (~1,500 large, mid and small caps, via SPTM)",
+}
+
+
+def universe(name: str = "sp1500", holdings_fn=fund_holdings) -> pd.DataFrame:
+    """Every company in a stock universe: symbol, name, sector ("" when unknown).
+
+    sp500 comes from the sector funds, so every row has a sector. sp1500 is the
+    SPDR Portfolio S&P 1500 fund's holdings, with sectors filled in for its S&P 500 part."""
+    if name not in UNIVERSES:
+        raise ValueError(f"unknown universe {name!r}; choose from {', '.join(UNIVERSES)}")
+    big = index_map(holdings_fn=holdings_fn)
+    big = big[["symbol", "name", "sector"]] if len(big) else pd.DataFrame(columns=["symbol", "name", "sector"])
+    if name == "sp500":
+        out = big
+    else:
+        allx = holdings_fn("SPTM")[["symbol", "name"]]
+        out = allx.merge(big[["symbol", "sector"]], on="symbol", how="left")
+        out = pd.concat([out, big[~big["symbol"].isin(allx["symbol"])]], ignore_index=True)
+    out["sector"] = out["sector"].fillna("")
+    return out.drop_duplicates("symbol").reset_index(drop=True)
+
+
+def chunked_history(symbols: list[str], period: str = "2y", chunk: int = 200,
+                    fetch=None) -> pd.DataFrame:
+    """Daily closes for a very large list, downloaded `chunk` symbols at a time so one
+    huge request can't time out or get throttled as a whole."""
+    fetch = fetch or bulk_history
+    syms = list(dict.fromkeys(symbols))
+    parts = []
+    for i in range(0, len(syms), chunk):
+        try:
+            parts.append(fetch(syms[i:i + chunk], period))
+        except Exception:
+            continue
+    parts = [p for p in parts if p is not None and not p.empty]
+    if not parts:
+        return pd.DataFrame()
+    out = pd.concat(parts, axis=1).sort_index()
+    return out.loc[:, ~out.columns.duplicated()].dropna(axis=1, how="all")
+
+
 INTRADAY = {"1D": ("1d", "5m"), "1W": ("5d", "30m")}
 
 

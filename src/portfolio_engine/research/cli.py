@@ -1,4 +1,4 @@
-"""Research subcommands: backtest, simulate, optimize. Never connect to a broker."""
+"""Research subcommands: backtest, simulate, optimize, predict. Never connect to a broker."""
 from __future__ import annotations
 
 import argparse
@@ -44,6 +44,18 @@ def add_research_parsers(sub) -> None:
     s.add_argument("--paths", type=int, default=5000)
     s.add_argument("--engine", default="bootstrap", choices=["bootstrap", "gbm"])
 
+    pr = sub.add_parser("predict", help="rank a whole stock universe on the alpha signals (research only)")
+    src = pr.add_mutually_exclusive_group()
+    src.add_argument("--universe", default="sp1500", choices=["sp500", "sp1500"],
+                     help="sp500 (~500) or sp1500 (~1,500 large, mid and small caps)")
+    src.add_argument("--tickers", nargs="+", help="score just these instead of a universe")
+    src.add_argument("--prices", help="CSV: date column + one price column per ticker")
+    pr.add_argument("--alpha", nargs="*", default=["momentum=1"],
+                    help="signal=weight pairs, e.g. momentum=1 low_vol=0.5 (signals: momentum reversal low_vol trend)")
+    pr.add_argument("--horizon", type=int, default=21, help="forecast horizon in trading days")
+    pr.add_argument("--top", type=int, default=25, help="rows to show from each end of the ranking")
+    pr.add_argument("--csv", metavar="FILE", help="write the full ranking for every stock to a CSV")
+
     o = sub.add_parser("optimize", help="compute weights from history (research only)")
     _data_args(o)
     o.add_argument("--lookback", type=int, default=252 * 3)
@@ -74,7 +86,58 @@ def _fmt(df: pd.DataFrame) -> str:
     return f.to_string()
 
 
+def predict(args) -> int:
+    from .. import market as M
+    from . import alpha as A
+    names = pd.Series(dtype=str)
+    if args.prices:
+        prices = load_csv(args.prices)
+    else:
+        if args.tickers:
+            syms = [t.upper() for t in args.tickers]
+        else:
+            uni = M.universe(args.universe)
+            names = uni.set_index("symbol")["name"]
+            syms = uni["symbol"].tolist()
+            print(f"Universe: {M.UNIVERSES[args.universe]} -> {len(syms)} symbols")
+        print(f"Downloading ~5 years of prices for {len(syms)} symbols (this can take a minute)...")
+        prices = M.chunked_history(syms, "5y")
+    weights = _alpha(args)
+    unknown = set(weights) - set(A.SIGNALS)
+    if unknown:
+        print(f"ERROR: unknown signal(s) {', '.join(sorted(unknown))}; choose from {', '.join(A.SIGNALS)}")
+        return 2
+    table, info = A.forecast_table(prices, weights, horizon=args.horizon)
+    if table.empty:
+        print("ERROR: fewer than 3 stocks with a year of price history; nothing to rank.")
+        return 2
+    table.insert(2, "name", names.reindex(table.index).fillna("").str.slice(0, 28))
+    print(f"\nScored {info['scored']} stocks as of {info['asof']:%Y-%m-%d} "
+          f"({info['dropped_short_history']} skipped: under a year of history).")
+    if "hist_mean_ic" in info:
+        print(f"Past accuracy on this universe: mean IC {info['hist_mean_ic']:.3f}, "
+              f"t-stat {info['hist_t_stat']:.1f}, right direction {info['hist_hit_rate']:.0%} of the time.")
+        if info["ic_used"] == 0:
+            print("The signal has NOT ranked these stocks well historically, so forecasts are set to 0.")
+    show = table[["rank", "name", "score", "raw_score", "forecast", "vol_ann"]].copy()
+    show["score"] = show["score"].map("{:+.2f}".format)
+    show["raw_score"] = show["raw_score"].map("{:+.2f}".format)
+    show["forecast"] = show["forecast"].map("{:+.2%}".format)
+    show["vol_ann"] = show["vol_ann"].map("{:.0%}".format)
+    show.columns = ["rank", "name", "score", "uncapped", f"vs universe, next {args.horizon}d", "volatility"]
+    print(f"\nTop {args.top}:\n" + show.head(args.top).to_string())
+    print(f"\nBottom {args.top}:\n" + show.tail(args.top).to_string())
+    if args.csv:
+        table.to_csv(args.csv, index_label="symbol")
+        print(f"\nWrote all {len(table)} rows to {args.csv}.")
+    print("\nForecasts are returns RELATIVE to the other stocks, not predictions that a stock will rise. "
+          "They are research output, not investment advice.")
+    return 0
+
+
 def dispatch(args) -> int:
+    if args.cmd == "predict":
+        return predict(args)
     try:
         prices = _prices(args)
     except DataError as e:
