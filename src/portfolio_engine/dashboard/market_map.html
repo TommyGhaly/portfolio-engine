@@ -61,21 +61,23 @@ const hint = document.getElementById("hint");
 function hex(c) { c = c.replace("#", ""); return [0, 2, 4].map(i => parseInt(c.substr(i, 2), 16)); }
 function mixRGB(a, b, t) { return a.map((x, i) => Math.round(x + (b[i] - x) * t)); }
 function rgb(a) { return `rgb(${a[0]},${a[1]},${a[2]})`; }
-// Each direction gets a pair of neighbouring hues, so a tile's gradient shifts slightly in hue
-// (green: mint -> emerald, red: coral -> rose) instead of just getting darker.
-const HUES = {
-  up:   [hex(DATA.dark ? "#3ee8a0" : "#4fd68a"), hex(DATA.dark ? "#1fb36b" : "#0f9a52")],
-  down: [hex(DATA.dark ? "#ff8a6b" : "#ff7f66"), hex(DATA.dark ? "#e0405f" : "#d8314f")],
-};
+// Color ramps (small move -> big move) come from the dashboard, so the map and the sector bars
+// agree. Every stop is a real green or red: no grey in between, so no muddy brown tiles.
+const RAMPS = { up: DATA.ramp_up.map(hex), down: DATA.ramp_down.map(hex) };
+function ramp(stops, t) {
+  const x = t * (stops.length - 1), i = Math.min(Math.floor(x), stops.length - 2);
+  return mixRGB(stops[i], stops[i + 1], x - i);
+}
 function shade(ret) {
   const base = hex(DATA.neutral);
   if (ret === null || isNaN(ret)) return { bg: `linear-gradient(150deg, ${rgb(base)}, ${rgb(base)})`,
                                            fg: DATA.ink, mix: 0, glow: "transparent" };
-  const t = Math.min(1, Math.abs(ret) / DATA.lim), m = 0.25 + 0.75 * t;
-  const [light, deep] = HUES[ret >= 0 ? "up" : "down"];
-  const a = mixRGB(base, light, Math.max(0.18, m - 0.12)), b = mixRGB(base, deep, m);
-  return { bg: `linear-gradient(150deg, ${rgb(a)} 0%, ${rgb(b)} 90%)`, fg: m > 0.5 ? "#fff" : DATA.ink, mix: m,
-           glow: `rgba(${b[0]},${b[1]},${b[2]},${(0.18 + 0.32 * t).toFixed(2)})` };
+  const t = Math.min(1, Math.abs(ret) / DATA.lim);
+  const b = ramp(RAMPS[ret >= 0 ? "up" : "down"], t);
+  const a = mixRGB(b, [255, 255, 255], DATA.dark ? 0.14 : 0.22);   // same hue, a touch lighter: soft sheen
+  const fg = (!DATA.dark && t < 0.4) ? "#1f2a24" : "#fff";
+  return { bg: `linear-gradient(150deg, ${rgb(a)} 0%, ${rgb(b)} 75%)`, fg, mix: t,
+           glow: `rgba(${b[0]},${b[1]},${b[2]},${(0.25 + 0.35 * t).toFixed(2)})` };
 }
 function pct(r) { return (r === null || isNaN(r)) ? "" : (r >= 0 ? "+" : "") + (r * 100).toFixed(2) + "%"; }
 

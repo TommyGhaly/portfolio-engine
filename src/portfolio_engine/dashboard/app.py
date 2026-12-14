@@ -1642,16 +1642,30 @@ def _hex(c: str) -> tuple[int, int, int]:
     return int(c[0:2], 16), int(c[2:4], 16), int(c[4:6], 16)
 
 
+# Heat colors for the map and sector bars: small move -> big move. Every stop is already a clear
+# green or red, so tiles never fade through grey/brown the way a grey-to-color blend does.
+RAMP_UP = (["#1d6b52", "#14905f", "#16b46c", "#34dd8b"] if DARK
+           else ["#b9ecd0", "#6fd49e", "#22b06b", "#0b8a4c"])
+RAMP_DOWN = (["#7d2c43", "#ad3250", "#d93d58", "#ff5d6c"] if DARK
+             else ["#fbc4c4", "#f4888c", "#e24653", "#bf1f35"])
+
+
+def _ramp(ret: float, lim: float) -> tuple[int, int, int]:
+    t = min(1.0, abs(ret) / lim) if lim > 0 else 1.0
+    stops = [_hex(c) for c in (RAMP_UP if ret >= 0 else RAMP_DOWN)]
+    x = t * (len(stops) - 1)
+    i = min(int(x), len(stops) - 2)
+    f = x - i
+    return tuple(round(a + (b - a) * f) for a, b in zip(stops[i], stops[i + 1]))
+
+
 def _shade(ret: float, lim: float) -> tuple[str, str]:
     """Background and text color for a piece of a bar: deeper green/red for bigger moves."""
     if ret != ret:
         return NEUTRAL_FILL, "inherit"
-    t = min(1.0, abs(ret) / lim) if lim > 0 else 1.0
-    a, b = _hex(NEUTRAL_FILL), _hex(UP if ret >= 0 else DOWN)
-    mix = 0.22 + 0.78 * t
-    rgb = tuple(round(x + (y - x) * mix) for x, y in zip(a, b))
-    text = "#ffffff" if mix > 0.55 else "inherit"
-    return "#%02x%02x%02x" % rgb, text
+    rgb = _ramp(ret, lim)
+    light_tile = not DARK and min(1.0, abs(ret) / lim if lim > 0 else 1.0) < 0.4
+    return "#%02x%02x%02x" % rgb, ("#1f2a24" if light_tile else "#ffffff")
 
 
 SHORT_SECTOR = {"Technology": "Tech", "Consumer discretionary": "Discretionary", "Communication": "Comms",
@@ -1710,7 +1724,8 @@ def market_map_data(m: pd.DataFrame, rets: pd.DataFrame, period: str, weights: d
                         "tip": [f"{w:.1%} of the S&P 500 · {len(d)} companies",
                                 f"{_pct(r)} {PERIOD_LABEL[period].lower()}", "Click to break it down"]})
     return {"sectors": sectors, "spx": _num(rets.loc["SPY", period]), "lim": float(lim),
-            "up": UP, "down": DOWN, "neutral": NEUTRAL_FILL, "ink": INK_TEXT, "dark": DARK}
+            "up": UP, "down": DOWN, "neutral": NEUTRAL_FILL, "ink": INK_TEXT, "dark": DARK,
+            "ramp_up": RAMP_UP, "ramp_down": RAMP_DOWN}
 
 
 def _market_map(m: pd.DataFrame, rets: pd.DataFrame, period: str, weights: dict, lim: float,
