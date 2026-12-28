@@ -16,6 +16,7 @@ import streamlit as st
 
 from portfolio_engine.config import ConfigError, load_config, parse_config
 from portfolio_engine.dashboard import views as V
+from portfolio_engine.dashboard import web as W
 from portfolio_engine.research.data import DataError, download, synthetic_prices
 from portfolio_engine.research.optimize import OPTIMIZERS
 from portfolio_engine.research.risk import COV_MODELS
@@ -145,13 +146,15 @@ def money(x: float) -> str:
 # ---------------------------------------------------------------- cached loaders
 
 HOLDINGS_FILE = "holdings.yaml"
+WEB = W.active()          # running in the browser from a published snapshot, not on your computer
 
 
 @st.cache_data(ttl=10, show_spinner=False)
 def cached_quotes(symbols: tuple[str, ...]):
     """Latest price + previous close. Short TTL so each live refresh gets fresh data."""
     from portfolio_engine.brokers.manual import yfinance_quotes
-    return yfinance_quotes(list(symbols)), pd.Timestamp.now()
+    asof = W.snapshot_time() if WEB else pd.Timestamp.now()
+    return yfinance_quotes(list(symbols)), asof
 
 
 def _quote_prices(instruments):
@@ -178,10 +181,16 @@ def read_holdings(path: str = HOLDINGS_FILE, instruments=()):
 
 def live_every():
     """Refresh interval in seconds when live prices are on, else None."""
+    if WEB:
+        return None                                         # the snapshot can't change under an open page
     return st.session_state.get("live_every", 30) if st.session_state.get("live_on", True) else None
 
 
 def asof_caption(asof) -> None:
+    if WEB:
+        st.caption(f"Yahoo Finance prices downloaded {asof:%b %d, %Y %H:%M} UTC. Updated each weekday "
+                   "after the US market closes.")
+        return
     on = live_every()
     st.caption(f"Prices as of {asof:%H:%M:%S}" + (f", refreshing every {on}s" if on else "") +
                ". Yahoo Finance quotes can be delayed about 15 minutes.")
@@ -939,6 +948,11 @@ def live_snapshot(cfg):
 
 
 def account_tab() -> None:
+    if WEB:            # targets and the broker connection live on your own computer
+        st.caption("Drift against your targets and a read-only broker connection need the local version "
+                   f"([how to install]({W.SOURCE_URL})). This is what it looks like:")
+        _account_body("Demo")
+        return
     mode = st.radio("Source", ["Manual (holdings file)", "Demo (simulated account)",
                                "Live IBKR (read-only)"], horizontal=True)
     # Only the holdings-file view auto-refreshes; the IBKR view connects on a button press.
@@ -1052,8 +1066,12 @@ def cached_holdings_prices(symbols: tuple[str, ...], benchmark: str, start: str)
 
 def risk_tab() -> None:
     c1, c2, c3, c4 = st.columns([2, 1, 1, 1.2], vertical_alignment="bottom")
-    hf = c1.text_input("Holdings file", HOLDINGS_FILE,
-                       help="Same file as manual mode. Enter cash and quantities from your app.")
+    if WEB:
+        hf = HOLDINGS_FILE
+        c1.caption("Uses the holdings at the top of the page.")
+    else:
+        hf = c1.text_input("Holdings file", HOLDINGS_FILE,
+                           help="Same file as manual mode. Enter cash and quantities from your app.")
     bench = c2.text_input("Benchmark", "SPY").strip().upper() or "SPY"
     years = c3.selectbox("Measure over", [1, 2, 3, 5], index=2, format_func=lambda y: f"{y} years")
     with_cash = c4.toggle("Count cash", value=True,
@@ -1978,7 +1996,8 @@ def contribute_tab() -> None:
         budget = c1.number_input("Budget per contribution ($)", 1.0, 1e6, 100.0, 25.0)
         freq = c2.selectbox("How often", list(FREQUENCIES), index=2, format_func=str.title)
         n = c3.number_input("Number of contributions", 1, 520, 12, 1)
-        method = c4.selectbox("Split it by", list(METHODS), format_func=METHODS.get,
+        method = c4.selectbox("Split it by", [m for m in METHODS if not (WEB and m == "targets")],
+                              format_func=METHODS.get,
                               help="Each contribution buys whatever is furthest below its target, "
                                    "so the mix drifts toward the target without selling.")
         whole = c5.toggle("Whole shares only", value=False,
@@ -2730,8 +2749,9 @@ def whatif_tab() -> None:
 
     st.caption("Build hypothetical portfolios and compare them with your real holdings on the same history. "
                "Enter shares; they're priced at the latest quote (delayed about 15 minutes). "
-               f"Saved to `{V.SCENARIO_FILE}` "
-               "on this computer; your holdings file is never touched and nothing is traded.")
+               + ("Saved in this browser only; your" if WEB else
+                  f"Saved to `{V.SCENARIO_FILE}` on this computer; your")
+               + " holdings file is never touched and nothing is traded.")
 
     left, right = st.columns([3, 2], gap="large")
     with right:
@@ -3045,12 +3065,17 @@ def predictions_tab() -> None:
 
 h1, h2, h3 = st.columns([5, 1, 1], vertical_alignment="bottom")
 h1.title("Portfolio Engine")
-h2.toggle("Live prices", value=True, key="live_on",
-          help="Re-prices your holdings file on a timer (Holdings risk and Account tabs).")
-h3.selectbox("Refresh every", [15, 30, 60, 300], index=1, key="live_every",
-             format_func=lambda s: f"{s}s" if s < 60 else f"{s // 60} min",
-             disabled=not st.session_state.get("live_on", True))
-st.caption("Local and view-only. Runs on 127.0.0.1; there is no button that places orders.")
+if not WEB:
+    h2.toggle("Live prices", value=True, key="live_on",
+              help="Re-prices your holdings file on a timer (Holdings risk and Account tabs).")
+    h3.selectbox("Refresh every", [15, 30, 60, 300], index=1, key="live_every",
+                 format_func=lambda s: f"{s}s" if s < 60 else f"{s // 60} min",
+                 disabled=not st.session_state.get("live_on", True))
+    st.caption("Local and view-only. Runs on 127.0.0.1; there is no button that places orders.")
+else:
+    st.caption(f"Runs entirely in your browser on daily prices. View-only, not investment advice. "
+               f"[Source code]({W.SOURCE_URL})")
+    W.holdings_panel()
 tab_m, tab_p, tab_r, tab_k, tab_w, tab_e, tab_s, tab_c, tab_d, tab_a = st.tabs(
     ["Market", "Predictions", "Research", "Holdings risk", "What-if", "Exposure", "Sector stress", "Contribute", "Demo", "Account"])
 with tab_m:

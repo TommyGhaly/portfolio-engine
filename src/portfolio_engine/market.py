@@ -131,9 +131,14 @@ def period_returns(closes: pd.DataFrame, quotes: dict[str, tuple[float, float]] 
 SSGA_HOLDINGS = "https://www.ssga.com/library-content/products/fund-data/etfs/us/holdings-daily-us-en-{}.xlsx"
 
 
+HOLDINGS_READER = None      # browser build: reads a file from the published snapshot (web/main.py)
+
+
 def fund_holdings(fund: str, timeout: int = 30) -> pd.DataFrame:
     """Every holding of a SPDR sector fund: symbol, name, weight in the fund (sums to ~1)."""
     import io
+    if HOLDINGS_READER:
+        return pd.read_csv(io.BytesIO(HOLDINGS_READER(f"funds/{fund}.csv")), keep_default_na=False)
     import urllib.request
     req = urllib.request.Request(SSGA_HOLDINGS.format(fund.lower()),
                                  headers={"User-Agent": "Mozilla/5.0 (portfolio-engine)"})

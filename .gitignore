@@ -32,3 +32,6 @@ dist/
 
 # --- Local tool config ---
 .claude/
+
+# --- Built website (web/build.py) ---
+_site/

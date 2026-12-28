@@ -149,9 +149,24 @@ It reports annual volatility, beta and correlation to the benchmark, the share o
 
 Cash counts as a holding with zero return and zero risk, so the numbers describe the whole account. Use `--exclude-cash` (or the dashboard's **Count cash** toggle) to measure invested holdings only. Today's weights are held fixed over the window. Holdings with no public price history (e.g. private companies) count toward total value but are listed separately instead of being assumed riskless.
 
+## Website (GitHub Pages)
+
+The dashboard also runs at **https://tommyghaly.github.io/portfolio-engine/** with nothing to install and no server. [stlite](https://github.com/whitphx/stlite) runs the same `app.py` inside the browser, on a price snapshot that `.github/workflows/pages.yml` publishes after the US close each weekday.
+
+- **Your holdings stay in your browser.** The site opens with made-up examples. Enter yours or import a `holdings.yaml` at the top of the page; it's saved in that browser only. Share counts and cash are never sent anywhere. Price files are fetched by symbol.
+- **Differences from `pe dashboard`:** prices are daily, not live. Symbols are limited to the S&P 1500 plus the common ETFs, stocks and coins listed in `web/build.py`. There's no broker connection or `config.yaml` targets.
+
+Build it locally:
+
+```bash
+python web/build.py                                # download prices and build _site/
+python web/build.py --reuse-data                   # rebuild the app only
+python -m http.server 8600 --bind 127.0.0.1 -d _site
+```
+
 ## Privacy
 
-`config.yaml`, `holdings*.yaml`, `targets*.yaml`, `logs/`, `.env` and `HALT` are git-ignored. `scripts/check_private.py` runs as a pre-commit hook. It blocks those files and any staged text that looks like an IBKR account id, an account or routing number, a card number, an API key or a token.
+`config.yaml`, `holdings*.yaml`, `targets*.yaml`, `logs/`, `.env` and `HALT` are git-ignored. `scripts/check_private.py` runs as a pre-commit hook. It blocks those files and any staged text that looks like an IBKR account id, an account or routing number, a card number, an API key or a token. The website build packages only git-tracked files, so none of these can reach the site.
 
 ## Disclaimer
 

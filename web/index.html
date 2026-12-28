@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Portfolio Engine</title>
+<meta name="description" content="Portfolio research dashboard: market map, risk, backtests and what-if. Runs entirely in your browser.">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>📈</text></svg>">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@stlite/browser@1.16.0/build/stlite.css">
+<style>
+  html, body { margin: 0; background: #f6f5f1; color: #2d2c29; }
+  #first { position: fixed; bottom: 24px; left: 0; right: 0; text-align: center; padding: 0 16px;
+           font: 15px/1.5 -apple-system, "Segoe UI", sans-serif; opacity: .75; pointer-events: none; z-index: 10; }
+  @media (prefers-color-scheme: dark) { html, body { background: #1a1a19; color: #e4e2db; } }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<div id="first">Starting Python in your browser. The first visit can take up to a minute; later ones are faster.</div>
+<noscript>This dashboard needs JavaScript.</noscript>
+<script type="module">
+import { mount } from "https://cdn.jsdelivr.net/npm/@stlite/browser@1.16.0/build/stlite.js";
+const here = new URL(".", location.href).href;
+const build = "__BUILD__";
+mount({
+  entrypoint: "main.py",
+  requirements: __REQUIREMENTS__,
+  archives: [{ url: `${here}app-${build}.zip`, format: "zip", options: {} }],
+  files: { "base_url.txt": `${here}data-${build}` },
+  idbfsMountpoints: ["/mine"],
+  streamlitConfig: __CONFIG__,
+}, document.getElementById("root"));
+const note = document.getElementById("first");
+new MutationObserver((_, o) => {
+  if (document.querySelector('[data-testid="stTabs"]')) { note.remove(); o.disconnect(); }
+}).observe(document.getElementById("root"), { childList: true, subtree: true });
+</script>
+</body>
+</html>
